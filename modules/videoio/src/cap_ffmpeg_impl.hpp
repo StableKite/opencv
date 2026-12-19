@@ -2629,8 +2629,18 @@ static AVCodecContext * icv_configure_video_stream_FFMPEG(AVFormatContext *oc,
     c->time_base.den = frame_rate;
     c->time_base.num = frame_rate_base;
     /* adjust time base for supported framerates */
-    if(codec && codec->supported_framerates){
-        const AVRational *p= codec->supported_framerates;
+    const AVRational *supported_framerates = NULL;
+#if LIBAVCODEC_VERSION_MAJOR >= 63
+    if (codec) {
+        const void *configs = NULL;
+        if (avcodec_get_supported_config(NULL, codec, AV_CODEC_CONFIG_FRAME_RATE, 0, &configs, NULL) >= 0)
+            supported_framerates = static_cast<const AVRational *>(configs);
+    }
+#else
+    supported_framerates = codec ? codec->supported_framerates : NULL;
+#endif
+    if(supported_framerates){
+        const AVRational *p= supported_framerates;
         AVRational req = {frame_rate, frame_rate_base};
         const AVRational *best=NULL;
         AVRational best_error= {INT_MAX, 1};
