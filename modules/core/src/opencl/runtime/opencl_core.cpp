@@ -46,6 +46,10 @@
 #include "opencv2/core.hpp" // CV_Error
 #include "opencv2/core/utils/configuration.private.hpp"
 
+#if defined(HAVE_OPENCL_STATIC) && (defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__))
+#include <dlfcn.h>
+#endif
+
 #if defined(HAVE_OPENCL_STATIC)
 #if defined __APPLE__
 #define CL_SILENCE_DEPRECATION
@@ -354,6 +358,11 @@ void* getOpenCLFunctionAddress(const char* name)
 # if defined(CL_VERSION_3_0)
     if (strcmp(name, "clCreateBufferWithProperties") == 0)
         return reinterpret_cast<void*>(clCreateBufferWithProperties);
+# elif defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+    // A linked OpenCL 3.0 runtime can be configured with the bundled 1.2 headers.
+    // Resolve its core entry point without requiring a 3.0 declaration at build time.
+    if (strcmp(name, "clCreateBufferWithProperties") == 0)
+        return dlsym(RTLD_DEFAULT, name);
 # endif
     CV_UNUSED(name);
     return NULL;
