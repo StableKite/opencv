@@ -374,6 +374,21 @@ CV_EXPORTS void attachContext(const String& platformName, void* platformID, void
 */
 CV_EXPORTS void convertFromBuffer(void* cl_mem_buffer, size_t step, int rows, int cols, int type, UMat& dst);
 
+/** @brief Wraps a live OpenCL buffer in a UMat without copying the data.
+@note The buffer must belong to the current OpenCV OpenCL context and allow
+  host and device reads and writes. OpenCV retains the cl_mem reference.
+  Keep any external allocation lease alive while the UMat is in use. Wait
+  for accesses from other queues before handing the buffer over. Use a UMat
+  ROI to represent nonzero offsets within a valid two-dimensional layout.
+@param cl_mem_buffer OpenCL buffer handle represented as an integer.
+@param step Number of bytes per row including padding.
+@param rows Number of rows.
+@param cols Number of columns.
+@param type OpenCV matrix type.
+*/
+CV_EXPORTS_W UMat createUMatFromOpenCLBuffer(size_t cl_mem_buffer, size_t step,
+                                            int rows, int cols, int type);
+
 /** @brief Creates a UMat backed by a Linux DMA-BUF without copying its contents.
 @note
   The DMA-BUF is imported into the current OpenCL context through

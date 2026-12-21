@@ -6647,19 +6647,6 @@ namespace cv { namespace ocl {
 */
 void convertFromBuffer(void* cl_mem_buffer, size_t step, int rows, int cols, int type, UMat& dst)
 {
-    int d = 2;
-    int sizes[] = { rows, cols };
-
-    CV_Assert(0 <= d && d <= CV_MAX_DIM);
-
-    dst.release();
-
-    dst.flags      = (type & Mat::TYPE_MASK) | Mat::MAGIC_VAL;
-    dst.usageFlags = USAGE_DEFAULT;
-
-    setSize(dst, d, sizes, 0, true);
-    dst.offset = 0;
-
     cl_mem             memobj = (cl_mem)cl_mem_buffer;
     cl_mem_object_type mem_type = 0;
 
@@ -6670,26 +6657,65 @@ void convertFromBuffer(void* cl_mem_buffer, size_t step, int rows, int cols, int
     size_t total = 0;
     CV_OCL_CHECK(clGetMemObjectInfo(memobj, CL_MEM_SIZE, sizeof(size_t), &total, 0));
 
-    CV_OCL_CHECK(clRetainMemObject(memobj));
+    CV_Assert(rows >= 0 && cols >= 0);
+    CV_Assert((size_t)cols <= step / CV_ELEM_SIZE(type));
+    CV_Assert(step % CV_ELEM_SIZE1(type) == 0);
+    CV_Assert(step == 0 || (size_t)rows <= total / step);
 
-    CV_Assert((int)step >= cols * CV_ELEM_SIZE(type));
-    CV_Assert(total >= rows * step);
+    UMat wrapped;
+    wrapped.flags = (type & Mat::TYPE_MASK) | Mat::MAGIC_VAL;
+    wrapped.usageFlags = USAGE_DEFAULT;
+    const int sizes[] = { rows, cols };
+    const size_t steps[] = { step, CV_ELEM_SIZE(type) };
+    setSize(wrapped, 2, sizes, steps, false);
+    wrapped.offset = 0;
 
     // attach clBuffer to UMatData
-    dst.u = new UMatData(getOpenCLAllocator());
-    dst.u->data            = 0;
-    dst.u->allocatorFlags_ = OpenCLAllocator::ALLOCATOR_FLAGS_EXTERNAL_BUFFER;  // not allocated from any OpenCV buffer pool
-    dst.u->flags           = static_cast<UMatData::MemoryFlag>(0);
-    dst.u->handle          = cl_mem_buffer;
-    dst.u->origdata        = 0;
-    dst.u->prevAllocator   = 0;
-    dst.u->size            = total;
-
-    finalizeHdr(dst);
-    dst.addref();
-
-    return;
+    std::unique_ptr<UMatData> data(new UMatData(getOpenCLAllocator()));
+    CV_OCL_CHECK(clRetainMemObject(memobj));
+    data->allocatorFlags_ = OpenCLAllocator::ALLOCATOR_FLAGS_EXTERNAL_BUFFER;
+    data->handle = cl_mem_buffer;
+    data->prevAllocator = 0;
+    data->size = total;
+    wrapped.u = data.release();
+    wrapped.addref();
+    finalizeHdr(wrapped);
+    dst = std::move(wrapped);
 } // convertFromBuffer()
+
+
+UMat createUMatFromOpenCLBuffer(size_t cl_mem_buffer, size_t step, int rows, int cols, int type)
+{
+    CV_CheckGT(cl_mem_buffer, (size_t)0, "OpenCL buffer is required");
+    CV_CheckGT(rows, 0, "rows must be positive");
+    CV_CheckGT(cols, 0, "cols must be positive");
+    CV_CheckEQ(type & Mat::TYPE_MASK, type, "Invalid OpenCV matrix type");
+    Context& context = Context::getDefault();
+    CV_CheckTrue(useOpenCL() && !context.empty(), "OpenCL is not available");
+
+    cl_mem mem = reinterpret_cast<cl_mem>(cl_mem_buffer);
+    cl_context buffer_context = NULL;
+    CV_OCL_CHECK(clGetMemObjectInfo(mem, CL_MEM_CONTEXT, sizeof(buffer_context), &buffer_context, NULL));
+    CV_CheckTrue(buffer_context == context.ptr(), "Buffer belongs to a different OpenCL context");
+
+    cl_mem_flags flags = 0;
+    CV_OCL_CHECK(clGetMemObjectInfo(mem, CL_MEM_FLAGS, sizeof(flags), &flags, NULL));
+    const cl_mem_flags access_restrictions = CL_MEM_READ_ONLY | CL_MEM_WRITE_ONLY |
+        CL_MEM_HOST_READ_ONLY | CL_MEM_HOST_WRITE_ONLY | CL_MEM_HOST_NO_ACCESS;
+    CV_CheckTrue((flags & access_restrictions) == 0, "A host- and device-readable read-write buffer is required");
+    for (cl_mem allocation = mem; allocation != NULL;)
+    {
+        CV_OCL_CHECK(clGetMemObjectInfo(allocation, CL_MEM_FLAGS, sizeof(flags), &flags, NULL));
+        CV_CheckTrue((flags & CL_MEM_USE_HOST_PTR) == 0, "Buffer storage must not depend on a host pointer");
+        cl_mem parent = NULL;
+        CV_OCL_CHECK(clGetMemObjectInfo(allocation, CL_MEM_ASSOCIATED_MEMOBJECT, sizeof(parent), &parent, NULL));
+        allocation = parent;
+    }
+
+    UMat result;
+    convertFromBuffer(reinterpret_cast<void*>(cl_mem_buffer), step, rows, cols, type, result);
+    return result;
+}
 
 
 namespace {
