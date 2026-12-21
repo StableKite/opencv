@@ -82,6 +82,13 @@ if(OPENCV_WORKAROUND_CMAKE_20989)
 endif()
 
 include(CheckLanguage)
+# check_language(ASM) probes without the C language and picks the system `cc`,
+# which does not accept the flags detected for another C compiler.
+if(NOT CMAKE_ASM_COMPILER AND NOT DEFINED ENV{ASM} AND NOT MSVC AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  set(CMAKE_ASM_COMPILER "${CMAKE_C_COMPILER}")
+  # With CC="ccache gcc" the real compiler is stored in ARG1.
+  set(CMAKE_ASM_COMPILER_ARG1 "${CMAKE_C_COMPILER_ARG1}")
+endif()
 check_language(ASM)
 if(CMAKE_ASM_COMPILER)
   enable_language(ASM)
@@ -179,7 +186,7 @@ OCV_OPTION(WITH_CAP_IOS "Enable iOS video capture" ON
 OCV_OPTION(WITH_CAROTENE "Use NVidia carotene acceleration library for ARM platform" (NOT CV_DISABLE_OPTIMIZATION)
   VISIBLE_IF (ARM OR AARCH64) AND NOT IOS AND NOT XROS)
 OCV_OPTION(WITH_KLEIDICV "Use KleidiCV library for ARM platforms" (NOT CV_DISABLE_OPTIMIZATION)
-  VISIBLE_IF (AARCH64 AND (ANDROID OR UNIX)))
+  VISIBLE_IF (AARCH64 AND (ANDROID OR UNIX OR CV_CLANG_CL)))
 OCV_OPTION(WITH_NDSRVP "Use Andes RVP extension" (NOT CV_DISABLE_OPTIMIZATION)
   VISIBLE_IF RISCV)
 OCV_OPTION(WITH_HAL_RVV "Use HAL RVV optimizations" (NOT CV_DISABLE_OPTIMIZATION)
@@ -248,6 +255,9 @@ OCV_OPTION(WITH_VULKAN "Include Vulkan support" OFF
 OCV_OPTION(WITH_OPENVINO "Include Intel OpenVINO toolkit support" (WITH_INF_ENGINE)
   VISIBLE_IF TRUE
   VERIFY TARGET ocv.3rdparty.openvino)
+OCV_OPTION(DOWNLOAD_OPENVINO "Download OpenVINO prebuilt binaries" OFF
+  VISIBLE_IF WITH_OPENVINO)
+set(OPENVINO_DOWNLOAD_VERSION "2026.5.0.23836.73088206582" CACHE STRING "OpenVINO version to download (prebuilt binaries), the full build number of the package")
 OCV_OPTION(WITH_WEBNN "Include WebNN support" OFF
   VISIBLE_IF TRUE
   VERIFY HAVE_WEBNN)
@@ -516,7 +526,12 @@ OCV_OPTION(ENABLE_CUDA_FIRST_CLASS_LANGUAGE "Enable CUDA as a first class langua
 OCV_OPTION(ENABLE_PYLINT              "Add target with Pylint checks"                            (BUILD_DOCS OR BUILD_EXAMPLES) IF (NOT CMAKE_CROSSCOMPILING AND NOT APPLE_FRAMEWORK) )
 OCV_OPTION(ENABLE_FLAKE8              "Add target with Python flake8 checker"                    (BUILD_DOCS OR BUILD_EXAMPLES) IF (NOT CMAKE_CROSSCOMPILING AND NOT APPLE_FRAMEWORK) )
 
-OCV_OPTION(WITH_UNIFONT               "Build 'uni' font (WQY MicroHei) into OpenCV"              (NOT BUILD_opencv_js)
+# Optional built-in fonts. Only the "sans" font (Rubik) is always compiled into imgproc;
+# the others cost ~150 KB (italic) and ~2 MB (uni) of library size and can instead be
+# supplied at run time as external files via cv::FontFace::setBuiltinFont().
+OCV_OPTION(WITH_ITALICFONT            "Build 'italic' font (Rubik Italic) into OpenCV"           OFF
+           VERIFY HAVE_ITALICFONT)
+OCV_OPTION(WITH_UNIFONT               "Build 'uni' font (WQY MicroHei) into OpenCV"              OFF
            VERIFY HAVE_UNIFONT)
 
 if(ENABLE_IMPL_COLLECTION)
@@ -663,6 +678,34 @@ if(ENABLE_CUDA_FIRST_CLASS_LANGUAGE)
       message(WARNING "CUDA: Not detected!  If you are not using the default host compiler (g++) then you need to specify both CMAKE_CUDA_HOST_COMPILER and CMAKE_CUDA_COMPILER. e.g. -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/clang++ -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc.")
     endif()
   endif()
+endif()
+
+# --- HIP/ROCm Support ---
+OCV_OPTION(WITH_HIP "Include AMD ROCm/HIP support" OFF)
+OCV_OPTION(OPENCV_ACCEL_AOT "Compile non-CPU HAL GPU kernels ahead of time with nvcc/hipcc, not at run time with NVRTC/hiprtc" OFF
+  VISIBLE_IF WITH_CUDA OR WITH_HIP)
+if(WITH_HIP AND NOT OPENCV_ACCEL_AOT)
+  set(HAVE_ACCEL_HIP_JIT ON)
+else()
+  set(HAVE_ACCEL_HIP_JIT OFF)
+endif()
+if(WITH_HIP AND NOT HAVE_ACCEL_HIP_JIT AND CMAKE_VERSION VERSION_LESS "3.21")
+  message(WARNING "HIP: CMake 3.21 or newer is required, found ${CMAKE_VERSION}. HIP support disabled.")
+elseif(WITH_HIP)
+  if(NOT HAVE_ACCEL_HIP_JIT)
+    include(CheckLanguage)
+    check_language(HIP)
+    if(CMAKE_HIP_COMPILER)
+      # Must precede enable_language(HIP): CMake caches its own CMAKE_HIP_ARCHITECTURES there,
+      # taken from the GPUs of the build machine.
+      include(cmake/OpenCVHipArchitectures.cmake)
+      ocv_hip_select_architectures()
+      if(OCV_HIP_ARCH_FOUND)
+        enable_language(HIP)
+      endif()
+    endif()
+  endif()
+  include(cmake/OpenCVDetectHIP.cmake)
 endif()
 
 # ----------------------------------------------------------------------------
@@ -1452,8 +1495,15 @@ if(WITH_VTK OR HAVE_VTK)
   status("    VTK support:" HAVE_VTK THEN "YES (ver ${VTK_VERSION})" ELSE NO)
 endif()
 
-if(WITH_UNIFONT OR HAVE_UNIFONT)
-  status("    Built-in Unicode font:" HAVE_UNIFONT THEN "YES" ELSE "NO")
+if(HAVE_HARFBUZZ)
+  set(_builtin_fonts "sans")
+  if(HAVE_ITALICFONT)
+    set(_builtin_fonts "${_builtin_fonts} italic")
+  endif()
+  if(HAVE_UNIFONT)
+    set(_builtin_fonts "${_builtin_fonts} uni")
+  endif()
+  status("    Built-in fonts:" "${_builtin_fonts}")
 endif()
 
 # ========================== MEDIA IO ==========================
@@ -1490,11 +1540,7 @@ if(WITH_WEBP OR HAVE_WEBP)
 endif()
 
 if(WITH_AVIF OR HAVE_AVIF)
-  if(libavif_VERSION)
-    status("    AVIF:" AVIF_FOUND THEN "${AVIF_LIBRARY} (ver ${libavif_VERSION})" ELSE "NO")
-  else()
-    status("    AVIF:" AVIF_FOUND THEN "${AVIF_LIBRARY}" ELSE "NO")
-  endif()
+  status("    AVIF:" AVIF_FOUND THEN "${AVIF_LIBRARY} (ver ${AVIF_VERSION})" ELSE "NO")
 endif()
 
 if(WITH_SPNG)
@@ -1763,6 +1809,8 @@ if(WITH_IPP AND HAVE_IPP)
   else()
     status("    Intel IPP IW:"   NO)
   endif()
+elseif(DEFINED WITH_IPP)
+  status("    Intel IPP:" WITH_IPP THEN "NO (download/detection failed)" ELSE "NO")
 endif()
 
 if(WITH_ARMPL AND HAVE_ARMPL)
@@ -1909,6 +1957,24 @@ if(WITH_CUDA OR HAVE_CUDA)
     status("    NVIDIA PTX archs:"     ${OPENCV_CUDA_ARCH_PTX})
   endif()
  endif()
+
+if(HAVE_CUDA)
+  status("    Non-CPU HAL CUDA kernels:" HAVE_ACCEL_CUDA_JIT THEN "JIT" ELSE "AOT")
+endif()
+
+if(WITH_HIP OR HAVE_HIP)
+  status("")
+  if(HAVE_HIP)
+    status("  AMD HIP:" ROCM_FOUND THEN "YES (ROCm ${ROCM_VERSION}, HIP ${hip_VERSION})"
+                                   ELSE "YES (HIP ${hip_VERSION}, ROCm version unknown)")
+    status("    Non-CPU HAL HIP kernels:" HAVE_ACCEL_HIP_JIT THEN "JIT" ELSE "AOT")
+    if(NOT HAVE_ACCEL_HIP_JIT)
+      status("    AMD GPU arch:"         ${CMAKE_HIP_ARCHITECTURES})
+    endif()
+  else()
+    status("  AMD HIP:" "NO")
+  endif()
+endif()
 
  if(WITH_CUDNN OR HAVE_CUDNN)
     status("")

@@ -316,11 +316,7 @@ struct MomentsInTile_SIMD<ushort, int, int64>
 
 #endif // CV_SIMD || CV_SIMD_SCALABLE
 
-template<typename T, typename WT, typename MT>
-#if defined __GNUC__ && __GNUC__ == 4 && __GNUC_MINOR__ >= 5 && __GNUC_MINOR__ < 9
-// Workaround for http://gcc.gnu.org/bugzilla/show_bug.cgi?id=60196
-__attribute__((optimize("no-tree-vectorize")))
-#endif
+template<typename T, typename WT, typename MT, bool normalizeBool = false>
 static void momentsInTile( const Mat& img, double* moments )
 {
     Size size = img.size();
@@ -333,11 +329,11 @@ static void momentsInTile( const Mat& img, double* moments )
         const T* ptr = img.ptr<T>(y);
         WT x0 = 0, x1 = 0, x2 = 0;
         MT x3 = 0;
-        x = vop(ptr, size.width, x0, x1, x2, x3);
+        x = normalizeBool ? 0 : vop(ptr, size.width, x0, x1, x2, x3);
 
         for( ; x < size.width; x++ )
         {
-            WT p = ptr[x];
+            WT p = normalizeBool ? (WT)(ptr[x] != 0) : (WT)ptr[x];
             WT xp = x * p, xxp;
 
             x0 += p;
@@ -486,6 +482,12 @@ static bool ocl_moments( InputArray _src, Moments& m, bool binary)
 #ifdef HAVE_IPP
 typedef IppStatus (CV_STDCALL * ippiMoments)(const void* pSrc, int srcStep, IppiSize roiSize, IppiMomentState_64f* pCtx);
 
+template<typename T, IppStatus (CV_STDCALL *fn)(const T*, int, IppiSize, IppiMomentState_64f*)>
+static IppStatus CV_STDCALL ippiMomentsWrap(const void* pSrc, int srcStep, IppiSize roiSize, IppiMomentState_64f* pCtx)
+{
+    return fn((const T*)pSrc, srcStep, roiSize, pCtx);
+}
+
 static bool ipp_moments(Mat &src, Moments &m )
 {
 #if IPP_VERSION_X100 >= 900
@@ -506,9 +508,9 @@ static bool ipp_moments(Mat &src, Moments &m )
     int stateSize = 0;
 
     ippiMoments ippiMoments64f =
-        (type == CV_8UC1)?(ippiMoments)ippiMoments64f_8u_C1R:
-        (type == CV_16UC1)?(ippiMoments)ippiMoments64f_16u_C1R:
-        (type == CV_32FC1)?(ippiMoments)ippiMoments64f_32f_C1R:
+        (type == CV_8UC1)?ippiMomentsWrap<Ipp8u, ippiMoments64f_8u_C1R>:
+        (type == CV_16UC1)?ippiMomentsWrap<Ipp16u, ippiMoments64f_16u_C1R>:
+        (type == CV_32FC1)?ippiMomentsWrap<Ipp32f, ippiMoments64f_32f_C1R>:
         NULL;
     if(!ippiMoments64f)
         return false;
@@ -635,14 +637,34 @@ cv::Moments cv::moments( InputArray _src, bool binary )
 
     if( binary || depth == CV_8U )
         func = momentsInTile<uchar, int, int>;
+    else if( depth == CV_Bool )
+        func = momentsInTile<uchar, int, int, true>;
+    else if( depth == CV_8S )
+        func = momentsInTile<schar, int, int>;
     else if( depth == CV_16U )
         func = momentsInTile<ushort, int, int64>;
     else if( depth == CV_16S )
         func = momentsInTile<short, int, int64>;
+    else if( depth == CV_16F )
+        func = momentsInTile<hfloat, double, double>;
+    else if( depth == CV_16BF )
+        func = momentsInTile<bfloat, double, double>;
+    else if( depth == CV_32U )
+        func = momentsInTile<unsigned, double, double>;
+    else if( depth == CV_32S )
+        func = momentsInTile<int, double, double>;
     else if( depth == CV_32F )
         func = momentsInTile<float, double, double>;
+    else if( depth == CV_64U )
+        func = momentsInTile<uint64, double, double>;
+    else if( depth == CV_64S )
+        func = momentsInTile<int64, double, double>;
     else if( depth == CV_64F )
         func = momentsInTile<double, double, double>;
+    else if( depth == CV_8F_E4M3FN )
+        func = momentsInTile<fp8_t, double, double>;
+    else if( depth == CV_8F_E4M3FNUZ )
+        func = momentsInTile<fp8a_t, double, double>;
     else
         CV_Error( cv::Error::StsUnsupportedFormat, "" );
 

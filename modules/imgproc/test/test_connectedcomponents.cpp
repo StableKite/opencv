@@ -234,6 +234,7 @@ TEST(Imgproc_ConnectedComponents, missing_background_pixels)
     EXPECT_EQ(stats.at<int32_t>(0, cv::CC_STAT_WIDTH), 0);
     EXPECT_EQ(stats.at<int32_t>(0, cv::CC_STAT_HEIGHT), 0);
     EXPECT_EQ(stats.at<int32_t>(0, cv::CC_STAT_LEFT), -1);
+    EXPECT_EQ(stats.at<int32_t>(0, cv::CC_STAT_TOP), -1);
     EXPECT_TRUE(std::isnan(centroids.at<double>(0, 0)));
     EXPECT_TRUE(std::isnan(centroids.at<double>(0, 1)));
 }
@@ -861,6 +862,21 @@ TEST(Imgproc_ConnectedComponents, regression_27568)
         }
     }
 }
+
+TEST(Imgproc_ConnectedComponents, empty_input_29854)
+{
+    // Regression test for #29854:
+    // Zero-size input must raise cv::Exception instead of SIGSEGV.
+    const int shapes[][2] = {{0, 400}, {400, 0}, {0, 0}};
+    for (const auto& s : shapes)
+    {
+        Mat mask(s[0], s[1], CV_8UC1);
+        Mat labels, stats, centroids;
+        EXPECT_THROW(connectedComponents(mask, labels), cv::Exception);
+        EXPECT_THROW(connectedComponentsWithStats(mask, labels, stats, centroids), cv::Exception);
+    }
+}
+
 
 }
 } // namespace

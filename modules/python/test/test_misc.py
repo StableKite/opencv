@@ -240,6 +240,19 @@ class Bindings(NewOpenCVTests):
             self.assertEqual(ref, cv.CV_MAKETYPE(depth, channels))
             self.assertEqual(ref, func(channels))
 
+    def test_type_constants_for_all_depths(self):
+        # Same depth list as export_matrix_type_constants() in api_refinement.py.
+        depths = ("CV_8U", "CV_8S", "CV_16U", "CV_16S", "CV_32S", "CV_32F", "CV_64F", "CV_16F",
+                  "CV_16BF", "CV_Bool", "CV_64U", "CV_64S", "CV_32U",
+                  "CV_8F_E4M3FN", "CV_8F_E4M3FNUZ")
+        for name in depths:
+            depth = getattr(cv, name)
+            make_type = getattr(cv, name + "C")
+            for channels in range(1, 5):
+                ref = cv.CV_MAKETYPE(depth, channels)
+                self.assertEqual(getattr(cv, "%sC%d" % (name, channels)), ref, name)
+                self.assertEqual(make_type(channels), ref, name)
+
 
 class Arguments(NewOpenCVTests):
 
@@ -285,6 +298,16 @@ class Arguments(NewOpenCVTests):
         res9 = cv.utils.dumpInputArray(a)
         self.assertEqual(res9, "InputArray: empty()=false kind=0x00010000 flags=0x01010000 total(-1)=1 dims(-1)=0 size(-1)=1x1 type(-1)=CV_32FC1")
 
+    def test_InputArray_int64(self):
+        """int64 is narrowed to CV_32S for backward compatibility, but only losslessly."""
+        int32_min, int32_max = np.iinfo(np.int32).min, np.iinfo(np.int32).max
+        for values in ([[1, 2], [3, 4]], [int32_min, int32_max]):
+            a = np.array(values, dtype=np.int64)
+            self.assertIn("type(-1)=CV_32SC1", cv.utils.dumpInputArray(a))
+        for values in ([[1, 2], [3, 1 << 40]], [int32_min - 1], [int32_max + 1]):
+            a = np.array(values, dtype=np.int64)
+            self.assertIn("type(-1)=CV_64SC1", cv.utils.dumpInputArray(a))
+
     def test_InputArrayOfArrays(self):
         res1 = cv.utils.dumpInputArrayOfArrays(None)
         # self.assertEqual(res1, "InputArray: noArray()")  # not supported
@@ -307,6 +330,11 @@ class Arguments(NewOpenCVTests):
         #a = np.zeros((2,3,4,5), dtype='f')
         #res6 = cv.utils.dumpInputArray([a, b])
         #self.assertEqual(res6, "InputArrayOfArrays: empty()=false kind=0x00050000 flags=0x01050000 total(-1)=2 dims(-1)=1 size(-1)=2x1 type(0)=CV_32FC1 dims(0)=4 size(0)=[2 3 4 5]")
+
+    def test_InputOutputArray(self):
+        a = np.zeros((2, 3), dtype=np.int32)
+        res, _ = cv.utils.dumpInputOutputArray(a)
+        self.assertIn('type(-1)=CV_32SC1', res)
 
     def test_unsupported_numpy_data_types_string_description(self):
         for dtype in (object, str, np.complex128):
@@ -556,6 +584,21 @@ class Arguments(NewOpenCVTests):
                                 np.array(['t', 'e', 's', 't']), 1, True, False):
             with self.assertRaises((TypeError), msg=get_no_exception_msg(not_convertible)):
                 _ = cv.utils.dumpString(not_convertible)
+
+    @unittest.skipIf(sys.version_info[0] < 3, 'lone surrogates need Python 3 str')
+    def test_parse_to_string_not_encodable(self):
+        # A lone surrogate can't be encoded as UTF-8; this used to crash the interpreter
+        not_encodable = 'a\udcff'
+        for func in (cv.utils.dumpString, cv.utils.dumpCString):
+            with self.assertRaises(UnicodeEncodeError, msg=get_no_exception_msg(not_encodable)):
+                _ = func(not_encodable)
+        # Functions with several overloads report the encoding error through cv.error
+        for call in (lambda: cv.putText(np.zeros((8, 8), np.uint8), not_encodable, (0, 7),
+                                        cv.FONT_HERSHEY_SIMPLEX, 0.3, 255),
+                     lambda: cv.imread(not_encodable),
+                     lambda: cv.imwrite(not_encodable, np.zeros((2, 2), np.uint8))):
+            with self.assertRaises((cv.error, UnicodeEncodeError), msg=get_no_exception_msg(not_encodable)):
+                call()
 
     def test_parse_to_rect_convertible(self):
         Rect = namedtuple('Rect', ('x', 'y', 'w', 'h'))
@@ -983,6 +1026,27 @@ class AlgorithmImplHit(NewOpenCVTests):
     def test_callable(self):
         res = cv.getDefaultAlgorithmHint()
         self.assertTrue(res is not None)
+
+
+class CopyMakeBorderTest(NewOpenCVTests):
+
+    def test_copy_make_border_with_values(self):
+        image = np.arange(3 * 4 * 9, dtype=np.uint8).reshape(3, 4, 9)
+        values = (-20.5, 1.25, 2.75, 3., 4., 5., 6., 254.75, 300.)
+        backing = np.empty((7, 8, 9), dtype=np.uint8)
+        dst = backing[1:-1, 1:-1]
+
+        expected = np.empty_like(dst)
+        expected[...] = [0, 1, 3, 3, 4, 5, 6, 255, 255]
+        expected[1:-1, 1:-1] = image
+        for border_values in (values, np.array(values)):
+            with self.subTest(type=type(border_values)):
+                dst.fill(231)
+                result = cv.copyMakeBorderWithBorderValues(image, 1, 1, 1, 1,
+                                                           cv.BORDER_CONSTANT, border_values, dst=dst)
+                self.assertIs(result, dst)
+                np.testing.assert_array_equal(result, expected)
+
 
 if __name__ == '__main__':
     NewOpenCVTests.bootstrap()

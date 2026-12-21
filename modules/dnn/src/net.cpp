@@ -135,6 +135,13 @@ void Net::finalizeNet()
 {
     CV_TRACE_FUNCTION();
     CV_Assert(impl);
+#ifdef OPENCV_DNN_OPENVINO_ENGINE
+    if (impl->ov_engine)
+    {
+        impl->finalizeOpenVINO();
+        return;
+    }
+#endif
 #ifdef HAVE_ONNXRUNTIME
     if (impl->useOrtEngine && impl->mainGraph && impl->modelFormat == DNN_MODEL_ONNX && !impl->modelFileName.empty())
     {
@@ -443,6 +450,13 @@ void Net::enableWinograd(bool useWinograd)
     return impl->enableWinograd(useWinograd);
 }
 
+void Net::enableTF32(bool useTF32)
+{
+    CV_TRACE_FUNCTION();
+    CV_Assert(impl);
+    return impl->enableTF32(useTF32);
+}
+
 int64 Net::getPerfProfile(std::vector<double>& timings)
 {
     CV_TRACE_FUNCTION();
@@ -526,7 +540,9 @@ void Net::reserveKVCache(int maxSequenceLength)
     if (impl->kvCacheManager.empty())
     {
         CV_LOG_WARNING(NULL, "DNN: reserveKVCache() has no effect, the model has no paged attention "
-                             "layers (no Attention/MultiHeadAttention/GroupQueryAttention op was imported). "
+                             "layers (no Attention/MultiHeadAttention op was imported, and a "
+                             "GroupQueryAttention node that carries seqlens_k or a rotary cache "
+                             "keeps its KV history in the graph instead). "
                              "Only the present.* -> past_key_values.* routing is active.");
         return;
     }

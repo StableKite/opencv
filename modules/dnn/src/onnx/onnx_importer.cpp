@@ -31,17 +31,12 @@
 #include <algorithm>
 
 
-#if defined _MSC_VER && _MSC_VER < 1910/*MSVS 2017*/
-#pragma warning(push)
-#pragma warning(disable: 4503)  // decorated name length exceeded, name was truncated
-#endif
-
-#if defined(__GNUC__) && __GNUC__ >= 5
+#if defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wsuggest-override"
 #endif
 #include "opencv-onnx.pb.h"
-#if defined(__GNUC__) && __GNUC__ >= 5
+#if defined(__GNUC__)
 #pragma GCC diagnostic pop
 #endif
 
@@ -54,29 +49,48 @@ CV__DNN_INLINE_NS_BEGIN
 
 #ifdef HAVE_PROTOBUF
 
-// Resolve an engine request to a concrete supported engine (ENGINE_OPENCV or ENGINE_ORT).
+// Resolve an engine request to a concrete supported engine (ENGINE_OPENCV, ENGINE_ORT or ENGINE_OPENVINO).
 // ENGINE_AUTO resolves to ENGINE_OPENCV. The OPENCV_FORCE_DNN_ENGINE override, when set to a
 // concrete engine, wins over the caller's choice; left unset (ENGINE_AUTO) it does not force.
 static int resolveOnnxEngine(int engine)
 {
     static const int engine_forced =
         (int)utils::getConfigurationParameterSizeT("OPENCV_FORCE_DNN_ENGINE", ENGINE_AUTO);
-    if (engine_forced == ENGINE_OPENCV || engine_forced == ENGINE_ORT)
+    if (engine_forced == ENGINE_OPENCV || engine_forced == ENGINE_ORT || engine_forced == ENGINE_OPENVINO)
         engine = engine_forced;
     if (engine == ENGINE_AUTO)
         engine = ENGINE_OPENCV;
-    if (engine != ENGINE_OPENCV && engine != ENGINE_ORT)
+    if (engine != ENGINE_OPENCV && engine != ENGINE_ORT && engine != ENGINE_OPENVINO)
     {
-        CV_LOG_WARNING(NULL, "DNN/ONNX: only ENGINE_AUTO, ENGINE_OPENCV and ENGINE_ORT are supported; "
+        CV_LOG_WARNING(NULL, "DNN/ONNX: only ENGINE_AUTO, ENGINE_OPENCV, ENGINE_ORT and ENGINE_OPENVINO are supported; "
                              "falling back to ENGINE_OPENCV.");
         engine = ENGINE_OPENCV;
     }
     return engine;
 }
 
-Net readNetFromONNX(const String& onnxFile, int engine)
+#ifndef OPENCV_DNN_OPENVINO_ENGINE
+// Also printed for WITH_OPENVINO=ON when OpenVINO is built as a DNN plugin (DNN_PLUGIN_LIST):
+// the plugin provides DNN_BACKEND_INFERENCE_ENGINE, but not the engine.
+static void warnNoOpenVINOEngine()
 {
-    if (resolveOnnxEngine(engine) == ENGINE_ORT)
+    CV_LOG_WARNING(NULL, "DNN/ONNX/OpenVINO: OpenCV was built without OpenVINO in the dnn module "
+                         "(WITH_OPENVINO=OFF, or OpenVINO built as a DNN plugin). Falling back to ENGINE_OPENCV.");
+}
+#endif
+
+Net readNetFromONNX(const String& onnxFile, int engine, bool mapExternalData)
+{
+    const int resolved = resolveOnnxEngine(engine);
+    if (resolved == ENGINE_OPENVINO)
+    {
+#ifdef OPENCV_DNN_OPENVINO_ENGINE
+        return readNetFromONNX2_OpenVINO(onnxFile);
+#else
+        warnNoOpenVINOEngine();
+#endif
+    }
+    if (resolved == ENGINE_ORT)
     {
 #ifdef HAVE_ONNXRUNTIME
         Net net = readNetFromONNX2_ORT(onnxFile);
@@ -89,12 +103,26 @@ Net readNetFromONNX(const String& onnxFile, int engine)
         CV_LOG_WARNING(NULL, "DNN/ONNX/ORT: OpenCV was built without ONNX Runtime (WITH_ONNXRUNTIME=OFF). Falling back to ENGINE_OPENCV.");
 #endif
     }
-    return readNetFromONNX2(onnxFile);
+    return readNetFromONNX2(onnxFile, mapExternalData);
+}
+
+Net readNetFromONNX(const String& onnxFile, int engine)
+{
+    return readNetFromONNX(onnxFile, engine, false);
 }
 
 Net readNetFromONNX(const char* buffer, size_t sizeBuffer, int engine)
 {
-    if (resolveOnnxEngine(engine) == ENGINE_ORT)
+    const int resolved = resolveOnnxEngine(engine);
+    if (resolved == ENGINE_OPENVINO)
+    {
+#ifdef OPENCV_DNN_OPENVINO_ENGINE
+        CV_Error(Error::StsNotImplemented, "DNN/ONNX/OpenVINO: loading from memory buffer is not supported");
+#else
+        warnNoOpenVINOEngine();
+#endif
+    }
+    if (resolved == ENGINE_ORT)
     {
 #ifdef HAVE_ONNXRUNTIME
         CV_Error(Error::StsNotImplemented, "DNN/ONNX/ORT: loading from memory buffer is not supported");
@@ -107,7 +135,16 @@ Net readNetFromONNX(const char* buffer, size_t sizeBuffer, int engine)
 
 Net readNetFromONNX(const std::vector<uchar>& buffer, int engine)
 {
-    if (resolveOnnxEngine(engine) == ENGINE_ORT)
+    const int resolved = resolveOnnxEngine(engine);
+    if (resolved == ENGINE_OPENVINO)
+    {
+#ifdef OPENCV_DNN_OPENVINO_ENGINE
+        CV_Error(Error::StsNotImplemented, "DNN/ONNX/OpenVINO: loading from memory buffer is not supported");
+#else
+        warnNoOpenVINOEngine();
+#endif
+    }
+    if (resolved == ENGINE_ORT)
     {
 #ifdef HAVE_ONNXRUNTIME
         CV_Error(Error::StsNotImplemented, "DNN/ONNX/ORT: loading from memory buffer is not supported");
@@ -159,6 +196,9 @@ Mat readTensorFromONNX(const String& path)
         for (int i = 0; i < dims; ++i) sizes[i] = (int)tensor_proto.dims(i);
         mat.create(dims, sizes.data(), cv_type);
     }
+    // getMatFromTensor() gives a rank-0 tensor a 1x1 header; keep the file's own rank.
+    if (dims == 0 && mat.total() == 1)
+        mat = mat.reshape(0, 0, nullptr);
     releaseONNXTensor(tensor_proto);
     return mat;
 }
@@ -166,6 +206,10 @@ Mat readTensorFromONNX(const String& path)
 #else  // HAVE_PROTOBUF
 
 #define DNN_PROTOBUF_UNSUPPORTED() CV_Error(Error::StsError, "DNN/ONNX: Build OpenCV with Protobuf to import ONNX models")
+
+Net readNetFromONNX(const String&, int, bool) {
+    DNN_PROTOBUF_UNSUPPORTED();
+}
 
 Net readNetFromONNX(const String&, int) {
     DNN_PROTOBUF_UNSUPPORTED();

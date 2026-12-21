@@ -121,6 +121,12 @@ void scalarToRawData(const Scalar& s, void* _buf, int type, int unroll_to)
     }
 }
 
+static void unrollScalar(uchar* scbuf, size_t esz, size_t blocksize)
+{
+    for (size_t i = esz; i < blocksize*esz; ++i)
+        scbuf[i] = scbuf[i - esz];
+}
+
 void convertAndUnrollScalar( const Mat& sc, int buftype, uchar* scbuf, size_t blocksize )
 {
     int scn = (int)sc.total(), cn = CV_MAT_CN(buftype);
@@ -136,8 +142,7 @@ void convertAndUnrollScalar( const Mat& sc, int buftype, uchar* scbuf, size_t bl
         for( size_t i = esz1; i < esz; i++ )
             scbuf[i] = scbuf[i - esz1];
     }
-    for( size_t i = esz; i < blocksize*esz; i++ )
-        scbuf[i] = scbuf[i - esz];
+    unrollScalar(scbuf, esz, blocksize);
 }
 
 template<typename T> static void
@@ -693,6 +698,12 @@ static bool can_apply_memset(const Mat &mat, const Scalar &s, int &fill_value)
     }
 }
 
+static void fillMatBytes(NAryMatIterator& it, size_t planeSize, int value)
+{
+    for (size_t i = 0; i < it.nplanes; ++i, ++it)
+        memset(it.ptrs[0], value, planeSize);
+}
+
 Mat& Mat::operator = (const Scalar& s)
 {
     CV_INSTRUMENT_REGION();
@@ -705,41 +716,35 @@ Mat& Mat::operator = (const Scalar& s)
     NAryMatIterator it(arrays, &dptr, 1);
     size_t elsize = it.size*elemSize();
     const int64* is = (const int64*)&s.val[0];
+    const bool isZero = (is[0] == 0 && is[1] == 0 && is[2] == 0 && is[3] == 0);
+    if (!isZero)
+        CV_CheckLE(channels(), 4, "A non-zero cv::Scalar can only initialize matrices with at most 4 channels; use Vec<_Tp, cn> initializer or setTo(InputArray) instead");
 
-    if( is[0] == 0 && is[1] == 0 && is[2] == 0 && is[3] == 0 )
+    int fill_value = 0;
+    if (isZero || can_apply_memset(*this, s, fill_value))
     {
-        for( size_t i = 0; i < it.nplanes; i++, ++it )
-            memset( dptr, 0, elsize );
+        fillMatBytes(it, elsize, fill_value);
+        return *this;
     }
-    else
+
+    if( it.nplanes > 0 )
     {
-        int fill_value = 0;
-        if ( can_apply_memset(*this, s, fill_value) )
-        {
-            for (size_t i = 0; i < it.nplanes; i++, ++it)
-                memset(dptr, fill_value, elsize);
-            return *this;
-        }
+        double scalar[12];
+        scalarToRawData(s, scalar, type(), 12);
+        size_t blockSize = 12*elemSize1();
 
-        if( it.nplanes > 0 )
+        for( size_t j = 0; j < elsize; j += blockSize )
         {
-            double scalar[12];
-            scalarToRawData(s, scalar, type(), 12);
-            size_t blockSize = 12*elemSize1();
-
-            for( size_t j = 0; j < elsize; j += blockSize )
-            {
-                size_t sz = MIN(blockSize, elsize - j);
-                CV_Assert(sz <= sizeof(scalar));
-                memcpy( dptr + j, scalar, sz );
-            }
+            size_t sz = MIN(blockSize, elsize - j);
+            CV_Assert(sz <= sizeof(scalar));
+            memcpy( dptr + j, scalar, sz );
         }
+    }
 
-        for( size_t i = 1; i < it.nplanes; i++ )
-        {
-            ++it;
-            memcpy( dptr, data, elsize );
-        }
+    for( size_t i = 1; i < it.nplanes; i++ )
+    {
+        ++it;
+        memcpy( dptr, data, elsize );
     }
     return *this;
 }
@@ -819,8 +824,8 @@ Mat& Mat::setTo(InputArray _value, InputArray _mask)
 
     CV_IPP_RUN_FAST(ipp_Mat_setTo_Mat(*this, value, mask), *this)
 
-    size_t esz = mcn > 1 ? elemSize1() : elemSize();
-    BinaryFunc copymask = getCopyMaskFunc(esz);
+    const size_t pixelSize = elemSize();
+    size_t esz = mcn > 1 ? elemSize1() : pixelSize;
 
     const Mat* arrays[] = { this, !mask.empty() ? &mask : 0, 0 };
     uchar* ptrs[2]={0,0};
@@ -830,7 +835,17 @@ Mat& Mat::setTo(InputArray _value, InputArray _mask)
     blockSize0 -= blockSize0 % mcn;    // must be divisible without remainder for unrolling and advancing
     AutoBuffer<uchar> _scbuf(blockSize0*esz + 32);
     uchar* scbuf = alignPtr((uchar*)_scbuf.data(), (int)sizeof(double));
-    convertAndUnrollScalar( value, type(), scbuf, blockSize0/mcn );
+    convertAndUnrollScalar(value, type(), scbuf, 1);
+
+    if (mask.empty() && (depth() == CV_8U || depth() == CV_8S) &&
+        std::all_of(scbuf + 1, scbuf + cn, [scbuf](uchar v) { return v == scbuf[0]; }))
+    {
+        fillMatBytes(it, it.size * pixelSize, scbuf[0]);
+        return *this;
+    }
+
+    unrollScalar(scbuf, pixelSize, blockSize0/mcn);
+    BinaryFunc copymask = getCopyMaskFunc(esz);
 
     for( size_t i = 0; i < it.nplanes; i++, ++it )
     {
@@ -910,6 +925,12 @@ void repeat(InputArray _src, int ny, int nx, OutputArray _dst)
     CV_Assert( ny > 0 && nx > 0 );
 
     Size ssize = _src.size();
+    if( ssize.empty() )
+    {
+        _dst.create(0, 0, _src.type());
+        return;
+    }
+    CV_Assert( (int64_t)ssize.height * ny <= INT_MAX && (int64_t)ssize.width * nx <= INT_MAX );
     _dst.create(ssize.height*ny, ssize.width*nx, _src.type());
 
 #if !defined __APPLE__
@@ -971,29 +992,36 @@ int cv::borderInterpolate( int p, int len, int borderType )
         p = p < 0 ? 0 : len - 1;
     else if( borderType == BORDER_REFLECT || borderType == BORDER_REFLECT_101 )
     {
-        int delta = borderType == BORDER_REFLECT_101;
+        const int delta = borderType == BORDER_REFLECT_101;
         if( len == 1 )
             return 0;
-        do
-        {
-            if( p < 0 )
-                p = -p - 1 + delta;
-            else
-                p = len - 1 - (p - len) - delta;
-        }
-#ifdef CV_STATIC_ANALYSIS
-        while(p < 0 || p >= len);
-#else
-        while( (unsigned)p >= (unsigned)len );
-#endif
+
+        const int64_t len64 = len;
+        const int64_t p64 = p;
+        // Fast path: single reflection without division for small deviations.
+        if( -len64 + delta <= p64 && p64 < 2 * len64 - delta )
+            return (int)(p64 < 0 ? -p64 - 1 + delta : 2 * len64 - 1 - delta - p64);
+        // Bounded fallback: O(1) modulo for large |p|
+        CV_Assert(len > 0);  // To not trigger % 0 below.
+        const int64_t period = 2 * (len64 - delta);
+        int64_t r64 = p64 % period;
+        if( r64 < 0 )
+            r64 += period;
+        if( r64 >= len64 )
+            r64 = period - r64 - 1 + delta;
+        p = (int)r64;
     }
     else if( borderType == BORDER_WRAP )
     {
-        CV_Assert(len > 0);
-        if( p < 0 )
-            p -= ((p-len+1)/len)*len;
-        if( p >= len )
-            p %= len;
+        if( p < 0 || p >= len )
+        {
+            CV_Assert(len > 0);
+            int64_t p64 = p;
+            p64 %= (int64_t)len;
+            if( p64 < 0 )
+                p64 += len;
+            p = (int)p64;
+        }
     }
     else if( borderType == BORDER_CONSTANT )
         p = -1;
@@ -1091,38 +1119,71 @@ void copyMakeConstBorder_8u( const uchar* src, size_t srcstep, cv::Size srcroi,
                              int top, int left, int cn, const uchar* value )
 {
     int i, j;
-    cv::AutoBuffer<uchar> _constBuf(dstroi.width*cn);
+    const size_t srcWidth = (size_t)srcroi.width * cn;
+    const size_t dstWidth = (size_t)dstroi.width * cn;
+    const size_t leftWidth = (size_t)left * cn;
+    const size_t rightWidth = dstWidth - srcWidth - leftWidth;
+    cv::AutoBuffer<uchar> _constBuf(dstWidth);
     uchar* constBuf = _constBuf.data();
-    int right = dstroi.width - srcroi.width - left;
     int bottom = dstroi.height - srcroi.height - top;
 
     for( i = 0; i < dstroi.width; i++ )
     {
         for( j = 0; j < cn; j++ )
-            constBuf[i*cn + j] = value[j];
+            constBuf[(size_t)i*cn + j] = value[j];
     }
 
-    srcroi.width *= cn;
-    dstroi.width *= cn;
-    left *= cn;
-    right *= cn;
-
-    uchar* dstInner = dst + dststep*top + left;
+    uchar* dstInner = dst + dststep*top + leftWidth;
 
     for( i = 0; i < srcroi.height; i++, dstInner += dststep, src += srcstep )
     {
         if( dstInner != src )
-            memcpy( dstInner, src, srcroi.width );
-        memcpy( dstInner - left, constBuf, left );
-        memcpy( dstInner + srcroi.width, constBuf, right );
+            memcpy( dstInner, src, srcWidth );
+        memcpy( dstInner - leftWidth, constBuf, leftWidth );
+        memcpy( dstInner + srcWidth, constBuf, rightWidth );
     }
 
     for( i = 0; i < top; i++ )
-        memcpy(dst + i * dststep, constBuf, dstroi.width);
+        memcpy(dst + i * dststep, constBuf, dstWidth);
 
     dst += (top + srcroi.height) * dststep;
     for( i = 0; i < bottom; i++ )
-        memcpy(dst + i * dststep, constBuf, dstroi.width);
+        memcpy(dst + i * dststep, constBuf, dstWidth);
+}
+
+}
+
+namespace cv {
+
+static Mat getBorderSource(InputArray srcArray, int top, int bottom, int left, int right)
+{
+    CV_Assert( top >= 0 && bottom >= 0 && left >= 0 && right >= 0 && srcArray.dims() <= 2 );
+    CV_Assert( !srcArray.empty() );
+
+    Mat src = srcArray.getMat();
+    CV_Assert( (int64_t)src.rows + top + bottom <= INT_MAX );
+    CV_Assert( (int64_t)src.cols + left + right <= INT_MAX );
+    return src;
+}
+
+template <typename MatT>
+static void adjustBorderROI(MatT& src, int& top, int& bottom, int& left, int& right, int borderType)
+{
+    if( src.isSubmatrix() && (borderType & BORDER_ISOLATED) == 0 )
+    {
+        Size wholeSize;
+        Point ofs;
+        src.locateROI(wholeSize, ofs);
+        int dtop = std::min(ofs.y, top);
+        int dbottom = std::min(wholeSize.height - src.rows - ofs.y, bottom);
+        int dleft = std::min(ofs.x, left);
+        int dright = std::min(wholeSize.width - src.cols - ofs.x, right);
+        src.adjustROI(dtop, dbottom, dleft, dright);
+        top -= dtop;
+        left -= dleft;
+        bottom -= dbottom;
+        right -= dright;
+    }
 }
 
 }
@@ -1157,21 +1218,7 @@ static bool ocl_copyMakeBorder( InputArray _src, OutputArray _dst, int top, int 
         return false;
 
     UMat src = _src.getUMat();
-    if( src.isSubmatrix() && !isolated )
-    {
-        Size wholeSize;
-        Point ofs;
-        src.locateROI(wholeSize, ofs);
-        int dtop = std::min(ofs.y, top);
-        int dbottom = std::min(wholeSize.height - src.rows - ofs.y, bottom);
-        int dleft = std::min(ofs.x, left);
-        int dright = std::min(wholeSize.width - src.cols - ofs.x, right);
-        src.adjustROI(dtop, dbottom, dleft, dright);
-        top -= dtop;
-        left -= dleft;
-        bottom -= dbottom;
-        right -= dright;
-    }
+    adjustBorderROI(src, top, bottom, left, right, isolated ? BORDER_ISOLATED : 0);
 
     _dst.create(src.rows + top + bottom, src.cols + left + right, type);
     UMat dst = _dst.getUMat();
@@ -1233,31 +1280,14 @@ void cv::copyMakeBorder( InputArray _src, OutputArray _dst, int top, int bottom,
 {
     CV_INSTRUMENT_REGION();
 
-    CV_Assert( top >= 0 && bottom >= 0 && left >= 0 && right >= 0 && _src.dims() <= 2);
+    Mat src = getBorderSource(_src, top, bottom, left, right);
 
     CV_OCL_RUN(_dst.isUMat(),
                ocl_copyMakeBorder(_src, _dst, top, bottom, left, right, borderType, value))
 
-    Mat src = _src.getMat();
-    int type = src.type();
+    adjustBorderROI(src, top, bottom, left, right, borderType);
 
-    if( src.isSubmatrix() && (borderType & BORDER_ISOLATED) == 0 )
-    {
-        Size wholeSize;
-        Point ofs;
-        src.locateROI(wholeSize, ofs);
-        int dtop = std::min(ofs.y, top);
-        int dbottom = std::min(wholeSize.height - src.rows - ofs.y, bottom);
-        int dleft = std::min(ofs.x, left);
-        int dright = std::min(wholeSize.width - src.cols - ofs.x, right);
-        src.adjustROI(dtop, dbottom, dleft, dright);
-        top -= dtop;
-        left -= dleft;
-        bottom -= dbottom;
-        right -= dright;
-    }
-
-    _dst.create( src.rows + top + bottom, src.cols + left + right, type );
+    _dst.create( src.rows + top + bottom, src.cols + left + right, src.type() );
     Mat dst = _dst.getMat();
 
     if(top == 0 && left == 0 && bottom == 0 && right == 0)
@@ -1289,5 +1319,46 @@ void cv::copyMakeBorder( InputArray _src, OutputArray _dst, int top, int bottom,
                                 dst.ptr(), dst.step, dst.size(),
                                 top, left, (int)src.elemSize(), (uchar*)buf.data() );
     }
+}
+
+void cv::copyMakeBorderWithBorderValues(InputArray _src, OutputArray _dst,
+                                       int top, int bottom, int left, int right,
+                                       int borderType, InputArray _borderValues)
+{
+    CV_INSTRUMENT_REGION();
+
+    CV_CheckEQ(borderType & ~BORDER_ISOLATED, (int)BORDER_CONSTANT, "Per-channel border values require BORDER_CONSTANT");
+    Mat values = _borderValues.getMat();
+    int cn = _src.channels();
+    int depth = _src.depth();
+    CV_Assert(values.dims >= 1 && values.dims <= 2);
+    CV_CheckEQ(values.checkVector(1, -1, false), cn, "The number of border values must equal the number of source channels");
+
+    // Scalar holds doubles, which cannot represent every 64-bit integer.
+    if (cn <= 4 && depth != CV_64S && depth != CV_64U)
+    {
+        Mat scalarValues;
+        values.convertTo(scalarValues, CV_64F);
+        Scalar value;
+        for (int i = 0; i < cn; i++)
+            value[i] = scalarValues.ptr<double>()[i];
+        copyMakeBorder(_src, _dst, top, bottom, left, right, borderType, value);
+        return;
+    }
+
+    Mat src = getBorderSource(_src, top, bottom, left, right);
+    adjustBorderROI(src, top, bottom, left, right, borderType);
+    if (top == 0 && bottom == 0 && left == 0 && right == 0)
+    {
+        src.copyTo(_dst);
+        return;
+    }
+
+    Mat pixel;
+    values.convertTo(pixel, src.depth());
+    _dst.create(src.rows + top + bottom, src.cols + left + right, src.type());
+    Mat dst = _dst.getMat();
+    copyMakeConstBorder_8u(src.ptr(), src.step, src.size(), dst.ptr(), dst.step, dst.size(),
+                          top, left, (int)src.elemSize(), pixel.ptr());
 }
 /* End of file. */

@@ -13,6 +13,7 @@
 // Copyright (C) 2000-2008, Intel Corporation, all rights reserved.
 // Copyright (C) 2009, Willow Garage Inc., all rights reserved.
 // Copyright (C) 2014-2015, Itseez Inc., all rights reserved.
+// Copyright (C) 2026, Advanced Micro Devices, Inc., all rights reserved.
 // Third party copyrights are property of their respective owners.
 //
 // Redistribution and use in source and binary forms, with or without modification,
@@ -54,6 +55,12 @@ template<typename T, int shift> struct FixPtCast
     typedef T rtype;
     rtype operator ()(type1 arg) const { return (T)((arg + (1 << (shift-1))) >> shift); }
 };
+template<typename T, int shift> struct FixPtUcharCast
+{
+    typedef ushort type1;
+    typedef T rtype;
+    rtype operator ()(type1 arg) const { return (T)((arg + (1 << (shift-1))) >> shift); }
+};
 
 template<typename T, int shift> struct FltCast
 {
@@ -83,6 +90,76 @@ template<typename T1, typename T2> int PyrUpVecV(T1**, T2**, int) { return 0; }
 template<typename T1, typename T2> int PyrUpVecVOneRow(T1**, T2*, int) { return 0; }
 
 #if (CV_SIMD || CV_SIMD_SCALABLE)
+// Dispatched AVX-512 VBMI implementations
+int PyrDownVecH_uchar_ushort_1_dispatch(const uchar* src, ushort* row, int width);
+int PyrDownVecH_uchar_ushort_2_dispatch(const uchar* src, ushort* row, int width);
+int PyrDownVecH_uchar_ushort_3_dispatch(const uchar* src, ushort* row, int width);
+int PyrDownVecH_uchar_ushort_4_dispatch(const uchar* src, ushort* row, int width);
+
+// uchar -> ushort intermediate storage implementations
+template<> int PyrDownVecH<uchar, ushort, 1>(const uchar* src, ushort* row, int width)
+{
+    int x = PyrDownVecH_uchar_ushort_1_dispatch(src, row, width);
+    return x;
+}
+
+template<> int PyrDownVecH<uchar, ushort, 2>(const uchar* src, ushort* row, int width)
+{
+    int x = PyrDownVecH_uchar_ushort_2_dispatch(src, row, width);
+    return x;
+}
+
+template<> int PyrDownVecH<uchar, ushort, 3>(const uchar* src, ushort* row, int width)
+{
+    int x = PyrDownVecH_uchar_ushort_3_dispatch(src, row, width);
+    return x;
+}
+
+template<> int PyrDownVecH<uchar, ushort, 4>(const uchar* src, ushort* row, int width)
+{
+    int x = PyrDownVecH_uchar_ushort_4_dispatch(src, row, width);
+    return x;
+
+}
+
+template<> int PyrDownVecV<ushort, uchar>(ushort** src, uchar* dst, int width)
+{
+    int x = 0;
+    const ushort *row0 = src[0], *row1 = src[1], *row2 = src[2], *row3 = src[3], *row4 = src[4];
+
+    for( ; x <= width - VTraits<v_uint8>::vlanes(); x += VTraits<v_uint8>::vlanes() )
+    {
+        v_uint16 r0, r1, r2, r3, r4, t0, t1;
+        r0 = vx_load(row0 + x);
+        r1 = vx_load(row1 + x);
+        r2 = vx_load(row2 + x);
+        r3 = vx_load(row3 + x);
+        r4 = vx_load(row4 + x);
+        t0 = v_add(v_add(v_add(r0, r4), v_add(r2, r2)), v_shl<2>(v_add(v_add(r1, r3), r2)));
+        r0 = vx_load(row0 + x + VTraits<v_uint16>::vlanes());
+        r1 = vx_load(row1 + x + VTraits<v_uint16>::vlanes());
+        r2 = vx_load(row2 + x + VTraits<v_uint16>::vlanes());
+        r3 = vx_load(row3 + x + VTraits<v_uint16>::vlanes());
+        r4 = vx_load(row4 + x + VTraits<v_uint16>::vlanes());
+        t1 = v_add(v_add(v_add(r0, r4), v_add(r2, r2)), v_shl<2>(v_add(v_add(r1, r3), r2)));
+        v_store(dst + x, v_rshr_pack<8>(t0, t1));
+    }
+    if (x <= width - VTraits<v_uint16>::vlanes())
+    {
+        v_uint16 r0, r1, r2, r3, r4, t0;
+        r0 = vx_load(row0 + x);
+        r1 = vx_load(row1 + x);
+        r2 = vx_load(row2 + x);
+        r3 = vx_load(row3 + x);
+        r4 = vx_load(row4 + x);
+        t0 = v_add(v_add(v_add(r0, r4), v_add(r2, r2)), v_shl<2>(v_add(v_add(r1, r3), r2)));
+        v_rshr_pack_store<8>(dst + x, t0);
+        x += VTraits<v_uint16>::vlanes();
+    }
+    vx_cleanup();
+
+    return x;
+}
 
 template<> int PyrDownVecH<uchar, int, 1>(const uchar* src, int* row, int width)
 {
@@ -112,35 +189,40 @@ template<> int PyrDownVecH<uchar, int, 2>(const uchar* src, int* row, int width)
 }
 template<> int PyrDownVecH<uchar, int, 3>(const uchar* src, int* row, int width)
 {
-    int idx[VTraits<v_int8>::max_nlanes/2 + 4];
-    for (int i = 0; i < VTraits<v_int8>::vlanes()/4 + 2; i++)
-    {
-        idx[i] = 6*i;
-        idx[i + VTraits<v_int8>::vlanes()/4 + 2] = 6*i + 3;
-    }
-
     int x = 0;
-    v_int16 v_6_4 = v_reinterpret_as_s16(vx_setall_u32(0x00040006));
-    for (; x <= width - VTraits<v_int8>::vlanes(); x += 3*VTraits<v_int8>::vlanes()/4, src += 6*VTraits<v_int8>::vlanes()/4, row += 3*VTraits<v_int8>::vlanes()/4)
+    const int VU8  = VTraits<v_uint8>::vlanes();
+    const int VU32 = VTraits<v_uint32>::vlanes();
+    const int step = (VU8 / 2) * 3;
+    const v_uint16 lo_mask = vx_setall_u16(0x00FFu);
+    const v_uint16 w6      = vx_setall_u16(6u);
+
+    for (; x <= width - step - 3; x += step, src += VU8 * 3, row += step)
     {
-        v_uint16 r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, r4l, r4h;
-        v_expand(vx_lut_quads(src, idx                       ), r0l, r0h);
-        v_expand(vx_lut_quads(src, idx + VTraits<v_int8>::vlanes()/4 + 2), r1l, r1h);
-        v_expand(vx_lut_quads(src, idx + 1                   ), r2l, r2h);
-        v_expand(vx_lut_quads(src, idx + VTraits<v_int8>::vlanes()/4 + 3), r3l, r3h);
-        v_expand(vx_lut_quads(src, idx + 2                   ), r4l, r4h);
+        v_uint8 s0R, s0G, s0B, scR, scG, scB, s4R, s4G, s4B;
+        v_load_deinterleave(src,      s0R, s0G, s0B);
+        v_load_deinterleave(src + 6,  scR, scG, scB);
+        v_load_deinterleave(src + 12, s4R, s4G, s4B);
 
-        v_zip(r2l, v_add(r1l, r3l), r1l, r3l);
-        v_zip(r2h, v_add(r1h, r3h), r1h, r3h);
-        r0l = v_add(r0l, r4l); r0h = v_add(r0h, r4h);
+        v_uint16 u0R = v_reinterpret_as_u16(s0R), ucR = v_reinterpret_as_u16(scR), up2R = v_reinterpret_as_u16(s4R);
+        v_uint16 u0G = v_reinterpret_as_u16(s0G), ucG = v_reinterpret_as_u16(scG), up2G = v_reinterpret_as_u16(s4G);
+        v_uint16 u0B = v_reinterpret_as_u16(s0B), ucB = v_reinterpret_as_u16(scB), up2B = v_reinterpret_as_u16(s4B);
 
-        v_store(row                      , v_pack_triplets(v_add(v_dotprod(v_reinterpret_as_s16(r1l), v_6_4), v_reinterpret_as_s32(v_expand_low(r0l)))));
-        v_store(row + 3*VTraits<v_int32>::vlanes()/4, v_pack_triplets(v_add(v_dotprod(v_reinterpret_as_s16(r3l), v_6_4), v_reinterpret_as_s32(v_expand_high(r0l)))));
-        v_store(row + 6*VTraits<v_int32>::vlanes()/4, v_pack_triplets(v_add(v_dotprod(v_reinterpret_as_s16(r1h), v_6_4), v_reinterpret_as_s32(v_expand_low(r0h)))));
-        v_store(row + 9*VTraits<v_int32>::vlanes()/4, v_pack_triplets(v_add(v_dotprod(v_reinterpret_as_s16(r3h), v_6_4), v_reinterpret_as_s32(v_expand_high(r0h)))));
+        // Five-tap [1,4,6,4,1] filter; max value 255×16 = 4080, fits uint16.
+        v_uint16 accR = v_add(v_add(v_and(u0R, lo_mask), v_and(up2R, lo_mask)),
+                        v_add(v_shl<2>(v_add(v_shr<8>(u0R), v_shr<8>(ucR))),
+                              v_mul(v_and(ucR, lo_mask), w6)));
+        v_uint16 accG = v_add(v_add(v_and(u0G, lo_mask), v_and(up2G, lo_mask)),
+                        v_add(v_shl<2>(v_add(v_shr<8>(u0G), v_shr<8>(ucG))),
+                              v_mul(v_and(ucG, lo_mask), w6)));
+        v_uint16 accB = v_add(v_add(v_and(u0B, lo_mask), v_and(up2B, lo_mask)),
+                        v_add(v_shl<2>(v_add(v_shr<8>(u0B), v_shr<8>(ucB))),
+                              v_mul(v_and(ucB, lo_mask), w6)));
+
+        unsigned* dst = reinterpret_cast<unsigned*>(row);
+        v_store_interleave(dst,          v_expand_low(accR),  v_expand_low(accG),  v_expand_low(accB));
+        v_store_interleave(dst + 3*VU32, v_expand_high(accR), v_expand_high(accG), v_expand_high(accB));
     }
     vx_cleanup();
-
     return x;
 }
 template<> int PyrDownVecH<uchar, int, 4>(const uchar* src, int* row, int width)
@@ -854,6 +936,142 @@ template <> int PyrUpVecVOneRow<float, float>(float** src, float* dst, int width
 
 #endif
 
+#if CV_SIMD128
+
+static CV_ALWAYS_INLINE void pyrUpH_u8(const uchar* src, int d, v_uint16x8& t0_lo, v_uint16x8& t0_hi,
+                                       v_uint16x8& t1_lo, v_uint16x8& t1_hi)
+{
+    v_uint16x8 a_lo, a_hi, b_lo, b_hi, c_lo, c_hi;
+    v_expand(v_load(src - d), a_lo, a_hi);
+    v_expand(v_load(src), b_lo, b_hi);
+    v_expand(v_load(src + d), c_lo, c_hi);
+    v_uint16x8 v_6 = v_setall_u16(6);
+    t0_lo = v_add(v_add(a_lo, v_mul_wrap(b_lo, v_6)), c_lo);
+    t0_hi = v_add(v_add(a_hi, v_mul_wrap(b_hi, v_6)), c_hi);
+    t1_lo = v_shl<2>(v_add(b_lo, c_lo));
+    t1_hi = v_shl<2>(v_add(b_hi, c_hi));
+}
+
+static CV_ALWAYS_INLINE v_int32x4 pyrUpH_lo(const v_uint16x8& v) {
+    return v_reinterpret_as_s32(v_expand_low(v));
+}
+static CV_ALWAYS_INLINE v_int32x4 pyrUpH_hi(const v_uint16x8& v) {
+    return v_reinterpret_as_s32(v_expand_high(v));
+}
+
+static CV_ALWAYS_INLINE void pyrUpH_s16(const short* src, int d, v_int32x4& t0_lo, v_int32x4& t0_hi,
+                                        v_int32x4& t1_lo, v_int32x4& t1_hi)
+{
+    v_int32x4 a_lo, a_hi, b_lo, b_hi, c_lo, c_hi;
+    v_expand(v_load(src - d), a_lo, a_hi);
+    v_expand(v_load(src), b_lo, b_hi);
+    v_expand(v_load(src + d), c_lo, c_hi);
+    v_int32x4 v_6 = v_setall_s32(6);
+    t0_lo = v_add(v_add(a_lo, v_mul(b_lo, v_6)), c_lo);
+    t0_hi = v_add(v_add(a_hi, v_mul(b_hi, v_6)), c_hi);
+    t1_lo = v_shl<2>(v_add(b_lo, c_lo));
+    t1_hi = v_shl<2>(v_add(b_hi, c_hi));
+}
+
+static CV_ALWAYS_INLINE void pyrUpH_f32(const float* src, int d, v_float32x4& t0, v_float32x4& t1)
+{
+    v_float32x4 a = v_load(src - d), b = v_load(src), c = v_load(src + d);
+    t0 = v_add(v_add(a, v_mul(b, v_setall_f32(6.f))), c);
+    t1 = v_mul(v_add(b, c), v_setall_f32(4.f));
+}
+
+template<> int PyrUpVecH<uchar, int, 1>(const uchar* src, int* row, int width)
+{
+    int x = 0;
+    for( ; x <= width - 16; x += 16 )
+    {
+        v_uint16x8 t0_lo, t0_hi, t1_lo, t1_hi;
+        pyrUpH_u8(src + x, 1, t0_lo, t0_hi, t1_lo, t1_hi);
+        int* r = row + 2*x;
+        v_store_interleave(r,      pyrUpH_lo(t0_lo), pyrUpH_lo(t1_lo));
+        v_store_interleave(r + 8,  pyrUpH_hi(t0_lo), pyrUpH_hi(t1_lo));
+        v_store_interleave(r + 16, pyrUpH_lo(t0_hi), pyrUpH_lo(t1_hi));
+        v_store_interleave(r + 24, pyrUpH_hi(t0_hi), pyrUpH_hi(t1_hi));
+    }
+    return x;
+}
+
+template<> int PyrUpVecH<uchar, int, 4>(const uchar* src, int* row, int width)
+{
+    int x = 0;
+    for( ; x <= width - 16; x += 16 )
+    {
+        v_uint16x8 t0_lo, t0_hi, t1_lo, t1_hi;
+        pyrUpH_u8(src + x, 4, t0_lo, t0_hi, t1_lo, t1_hi);
+        int* r = row + 2*x;
+        v_store(r,      pyrUpH_lo(t0_lo));
+        v_store(r + 4,  pyrUpH_lo(t1_lo));
+        v_store(r + 8,  pyrUpH_hi(t0_lo));
+        v_store(r + 12, pyrUpH_hi(t1_lo));
+        v_store(r + 16, pyrUpH_lo(t0_hi));
+        v_store(r + 20, pyrUpH_lo(t1_hi));
+        v_store(r + 24, pyrUpH_hi(t0_hi));
+        v_store(r + 28, pyrUpH_hi(t1_hi));
+    }
+    return x;
+}
+
+template<> int PyrUpVecH<short, int, 1>(const short* src, int* row, int width)
+{
+    int x = 0;
+    for( ; x <= width - 8; x += 8 )
+    {
+        v_int32x4 t0_lo, t0_hi, t1_lo, t1_hi;
+        pyrUpH_s16(src + x, 1, t0_lo, t0_hi, t1_lo, t1_hi);
+        v_store_interleave(row + 2*x,     t0_lo, t1_lo);
+        v_store_interleave(row + 2*x + 8, t0_hi, t1_hi);
+    }
+    return x;
+}
+
+template<> int PyrUpVecH<short, int, 4>(const short* src, int* row, int width)
+{
+    int x = 0;
+    for( ; x <= width - 8; x += 8 )
+    {
+        v_int32x4 t0_lo, t0_hi, t1_lo, t1_hi;
+        pyrUpH_s16(src + x, 4, t0_lo, t0_hi, t1_lo, t1_hi);
+        int* r = row + 2*x;
+        v_store(r,      t0_lo);
+        v_store(r + 4,  t1_lo);
+        v_store(r + 8,  t0_hi);
+        v_store(r + 12, t1_hi);
+    }
+    return x;
+}
+
+template<> int PyrUpVecH<float, float, 1>(const float* src, float* row, int width)
+{
+    int x = 0;
+    for( ; x <= width - 4; x += 4 )
+    {
+        v_float32x4 t0, t1;
+        pyrUpH_f32(src + x, 1, t0, t1);
+        v_store_interleave(row + 2*x, t0, t1);
+    }
+    return x;
+}
+
+template<> int PyrUpVecH<float, float, 4>(const float* src, float* row, int width)
+{
+    int x = 0;
+    for( ; x <= width - 4; x += 4 )
+    {
+        v_float32x4 t0, t1;
+        pyrUpH_f32(src + x, 4, t0, t1);
+        v_store(row + 2*x,     t0);
+        v_store(row + 2*x + 4, t1);
+    }
+    return x;
+}
+
+#endif // CV_SIMD128
+
 template<class CastOp>
 struct PyrDownInvoker : ParallelLoopBody
 {
@@ -1013,12 +1231,14 @@ void PyrDownInvoker<CastOp>::operator()(const Range& range) const
                     }
                 }
 
-                // tabR
+                // tabR: advance by 2*cn per output pixel so each right-border column samples 2 source columns apart.
                 const int* tabR = *_tabR;
                 for (int x_ = 0; x < dsize.width; x++, x_++)
                 {
-                    row[x] = src[tabR[x_+cn*2]]*6 + (src[tabR[x_+cn]] + src[tabR[x_+cn*3]])*4 +
-                        src[tabR[x_]] + src[tabR[x_+cn*4]];
+                    int tx = (*_tabM)[x_];
+                    row[x] = src[tabR[tx + cn * 2]] * 6 +
+                             (src[tabR[tx + cn]] + src[tabR[tx + cn * 3]]) * 4 +
+                             src[tabR[tx]] + src[tabR[tx + cn * 4]];
                 }
             } while (0);
         }
@@ -1102,7 +1322,19 @@ pyrUp_( const Mat& _src, Mat& _dst, int)
                 }
             }
 
-            for( x = cn; x < ssize.width - cn; x++ )
+            x = cn;
+            switch( cn )
+            {
+            case 1:
+                x += PyrUpVecH<T, WT, 1>(src + cn, row + 2*cn, ssize.width - 2*cn);
+                break;
+            case 4:
+                x += PyrUpVecH<T, WT, 4>(src + cn, row + 2*cn, ssize.width - 2*cn);
+                break;
+            default:
+                break;
+            }
+            for( ; x < ssize.width - cn; x++ )
             {
                 int dx = dtab[x];
                 WT t0 = src[x-cn] + src[x]*6 + src[x+cn];
@@ -1182,6 +1414,10 @@ static bool ocl_pyrDown( InputArray _src, OutputArray _dst, const Size& _dsz, in
     int kercn = 1;
     if (depth == CV_8U && float_depth == CV_32F && cn == 1 && ocl::Device::getDefault().isIntel())
         kercn = 4;
+    int borderTypeNI = borderType & ~BORDER_ISOLATED;
+    if (borderTypeNI <= BORDER_CONSTANT || borderTypeNI > BORDER_REFLECT_101)
+        return false;
+
     const char * const borderMap[] = { "BORDER_CONSTANT", "BORDER_REPLICATE", "BORDER_REFLECT", "BORDER_WRAP",
                                        "BORDER_REFLECT_101" };
     char cvt[2][50];
@@ -1192,7 +1428,7 @@ static bool ocl_pyrDown( InputArray _src, OutputArray _dst, const Size& _dsz, in
             ocl::convertTypeStr(float_depth, depth, cn, cvt[0], sizeof(cvt[0])),
             ocl::convertTypeStr(depth, float_depth, cn, cvt[1], sizeof(cvt[1])),
             doubleSupport ? " -D DOUBLE_SUPPORT" : "", ocl::typeToStr(depth),
-            cn, kercn, float_depth, borderMap[borderType], local_size
+            cn, kercn, float_depth, borderMap[borderTypeNI], local_size
     );
     ocl::Kernel k("pyrDown", ocl::imgproc::pyr_down_oclsrc, buildOptions);
     if (k.empty())
@@ -1267,7 +1503,8 @@ void cv::pyrDown( InputArray _src, OutputArray _dst, const Size& _dsz, int borde
 {
     CV_INSTRUMENT_REGION();
 
-    CV_Assert(borderType != BORDER_CONSTANT);
+    int borderTypeNI = borderType & ~BORDER_ISOLATED;
+    CV_Assert(borderTypeNI != BORDER_CONSTANT);
 
     CV_OCL_RUN(_src.dims() <= 2 && _dst.isUMat(),
                ocl_pyrDown(_src, _dst, _dsz, borderType))
@@ -1285,16 +1522,30 @@ void cv::pyrDown( InputArray _src, OutputArray _dst, const Size& _dsz, int borde
         src.locateROI( wsz, ofs );
         CALL_HAL(pyrDown, cv_hal_pyrdown_offset, src.data, src.step, src.cols, src.rows,
                  dst.data, dst.step, dst.cols, dst.rows, depth, src.channels(),
-                 ofs.x, ofs.y, wsz.width - src.cols - ofs.x, wsz.height - src.rows - ofs.y, borderType & (~BORDER_ISOLATED));
+                 ofs.x, ofs.y, wsz.width - src.cols - ofs.x, wsz.height - src.rows - ofs.y, borderTypeNI);
     }
     else
     {
-        CALL_HAL(pyrDown, cv_hal_pyrdown, src.data, src.step, src.cols, src.rows, dst.data, dst.step, dst.cols, dst.rows, depth, src.channels(), borderType);
+        CALL_HAL(pyrDown, cv_hal_pyrdown, src.data, src.step, src.cols, src.rows, dst.data, dst.step, dst.cols, dst.rows, depth, src.channels(), borderTypeNI);
     }
+    // The 16-bit kernel is compiled only as AVX512_ICL. This macro is 0 unless that
+    // object is in the build, so a default build keeps the int SIMD horizontal pass.
+    // AVX2: 16-bit intermediates have negligible uplift.
+    // ARM: 16-bit intermediates are 5 to 10% slower.
+    bool use_avx512_icl = CV_CPU_HAS_SUPPORT_AVX512_ICL;
 
     PyrFunc func = 0;
     if( depth == CV_8U )
-        func = pyrDown_< FixPtCast<uchar, 8> >;
+    {
+        if(use_avx512_icl)
+        {
+            func = pyrDown_< FixPtUcharCast<uchar, 8> >;
+        }
+        else
+        {
+            func = pyrDown_< FixPtCast<uchar, 8> >;
+        }
+    }
     else if( depth == CV_16S )
         func = pyrDown_< FixPtCast<short, 8> >;
     else if( depth == CV_16U )
@@ -1306,70 +1557,9 @@ void cv::pyrDown( InputArray _src, OutputArray _dst, const Size& _dsz, int borde
     else
         CV_Error( cv::Error::StsUnsupportedFormat, "" );
 
-    func( src, dst, borderType );
+    func( src, dst, borderTypeNI );
 }
 
-
-#if defined(HAVE_IPP)
-namespace cv
-{
-static bool ipp_pyrup( InputArray _src, OutputArray _dst, const Size& _dsz, int borderType )
-{
-    CV_INSTRUMENT_REGION_IPP();
-
-#if IPP_VERSION_X100 >= 810 && !IPP_DISABLE_PYRAMIDS_UP
-    Size sz = _src.dims() <= 2 ? _src.size() : Size();
-    Size dsz = _dsz.empty() ? Size(_src.cols()*2, _src.rows()*2) : _dsz;
-
-    Mat src = _src.getMat();
-    _dst.create( dsz, src.type() );
-    Mat dst = _dst.getMat();
-    int depth = src.depth();
-
-    {
-        bool isolated = (borderType & BORDER_ISOLATED) != 0;
-        int borderTypeNI = borderType & ~BORDER_ISOLATED;
-        if (borderTypeNI == BORDER_DEFAULT && (!src.isSubmatrix() || isolated) && dsz == Size(src.cols*2, src.rows*2))
-        {
-            typedef IppStatus (CV_STDCALL * ippiPyrUp)(const void* pSrc, int srcStep, void* pDst, int dstStep, IppiSize srcRoi, Ipp8u* buffer);
-            int type = src.type();
-            CV_SUPPRESS_DEPRECATED_START
-            ippiPyrUp pyrUpFunc = type == CV_8UC1 ? (ippiPyrUp) ippiPyrUp_Gauss5x5_8u_C1R :
-                                  type == CV_8UC3 ? (ippiPyrUp) ippiPyrUp_Gauss5x5_8u_C3R :
-                                  type == CV_32FC1 ? (ippiPyrUp) ippiPyrUp_Gauss5x5_32f_C1R :
-                                  type == CV_32FC3 ? (ippiPyrUp) ippiPyrUp_Gauss5x5_32f_C3R : 0;
-            CV_SUPPRESS_DEPRECATED_END
-
-            if (pyrUpFunc)
-            {
-                int bufferSize;
-                IppiSize srcRoi = { src.cols, src.rows };
-                IppDataType dataType = depth == CV_8U ? ipp8u : ipp32f;
-                CV_SUPPRESS_DEPRECATED_START
-                IppStatus ok = ippiPyrUpGetBufSize_Gauss5x5(srcRoi.width, dataType, src.channels(), &bufferSize);
-                CV_SUPPRESS_DEPRECATED_END
-                if (ok >= 0)
-                {
-                    Ipp8u* buffer = ippsMalloc_8u_L(bufferSize);
-                    ok = pyrUpFunc(src.data, (int) src.step, dst.data, (int) dst.step, srcRoi, buffer);
-                    ippsFree(buffer);
-
-                    if (ok >= 0)
-                    {
-                        CV_IMPL_ADD(CV_IMPL_IPP);
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-#else
-    CV_UNUSED(_src); CV_UNUSED(_dst); CV_UNUSED(_dsz); CV_UNUSED(borderType);
-#endif
-    return false;
-}
-}
-#endif
 
 void cv::pyrUp( InputArray _src, OutputArray _dst, const Size& _dsz, int borderType )
 {
@@ -1389,14 +1579,6 @@ void cv::pyrUp( InputArray _src, OutputArray _dst, const Size& _dsz, int borderT
 
     CALL_HAL(pyrUp, cv_hal_pyrup, src.data, src.step, src.cols, src.rows, dst.data, dst.step, dst.cols, dst.rows, depth, src.channels(), borderType);
 
-#ifdef HAVE_IPP
-    bool isolated = (borderType & BORDER_ISOLATED) != 0;
-    int borderTypeNI = borderType & ~BORDER_ISOLATED;
-#endif
-    CV_IPP_RUN(borderTypeNI == BORDER_DEFAULT && (!_src.isSubmatrix() || isolated) && dsz == Size(_src.cols()*2, _src.rows()*2),
-        ipp_pyrup( _src,  _dst,  _dsz,  borderType));
-
-
     PyrFunc func = 0;
     if( depth == CV_8U )
         func = pyrUp_< FixPtCast<uchar, 6> >;
@@ -1414,121 +1596,6 @@ void cv::pyrUp( InputArray _src, OutputArray _dst, const Size& _dsz, int borderT
     func( src, dst, borderType );
 }
 
-
-#ifdef HAVE_IPP
-namespace cv
-{
-static bool ipp_buildpyramid( InputArray _src, OutputArrayOfArrays _dst, int maxlevel, int borderType )
-{
-    CV_INSTRUMENT_REGION_IPP();
-
-#if IPP_VERSION_X100 >= 810 && !IPP_DISABLE_PYRAMIDS_BUILD
-    Mat src = _src.getMat();
-    _dst.create( maxlevel + 1, 1, 0 );
-    _dst.getMatRef(0) = src;
-
-    int i=1;
-
-    {
-        bool isolated = (borderType & BORDER_ISOLATED) != 0;
-        int borderTypeNI = borderType & ~BORDER_ISOLATED;
-        if (borderTypeNI == BORDER_DEFAULT && (!src.isSubmatrix() || isolated))
-        {
-            typedef IppStatus (CV_STDCALL * ippiPyramidLayerDownInitAlloc)(void** ppState, IppiSize srcRoi, Ipp32f rate, void* pKernel, int kerSize, int mode);
-            typedef IppStatus (CV_STDCALL * ippiPyramidLayerDown)(void* pSrc, int srcStep, IppiSize srcRoiSize, void* pDst, int dstStep, IppiSize dstRoiSize, void* pState);
-            typedef IppStatus (CV_STDCALL * ippiPyramidLayerDownFree)(void* pState);
-
-            int type = src.type();
-            int depth = src.depth();
-            ippiPyramidLayerDownInitAlloc pyrInitAllocFunc = 0;
-            ippiPyramidLayerDown pyrDownFunc = 0;
-            ippiPyramidLayerDownFree pyrFreeFunc = 0;
-
-            if (type == CV_8UC1)
-            {
-                pyrInitAllocFunc = (ippiPyramidLayerDownInitAlloc) ippiPyramidLayerDownInitAlloc_8u_C1R;
-                pyrDownFunc = (ippiPyramidLayerDown) ippiPyramidLayerDown_8u_C1R;
-                pyrFreeFunc = (ippiPyramidLayerDownFree) ippiPyramidLayerDownFree_8u_C1R;
-            }
-            else if (type == CV_8UC3)
-            {
-                pyrInitAllocFunc = (ippiPyramidLayerDownInitAlloc) ippiPyramidLayerDownInitAlloc_8u_C3R;
-                pyrDownFunc = (ippiPyramidLayerDown) ippiPyramidLayerDown_8u_C3R;
-                pyrFreeFunc = (ippiPyramidLayerDownFree) ippiPyramidLayerDownFree_8u_C3R;
-            }
-            else if (type == CV_32FC1)
-            {
-                pyrInitAllocFunc = (ippiPyramidLayerDownInitAlloc) ippiPyramidLayerDownInitAlloc_32f_C1R;
-                pyrDownFunc = (ippiPyramidLayerDown) ippiPyramidLayerDown_32f_C1R;
-                pyrFreeFunc = (ippiPyramidLayerDownFree) ippiPyramidLayerDownFree_32f_C1R;
-            }
-            else if (type == CV_32FC3)
-            {
-                pyrInitAllocFunc = (ippiPyramidLayerDownInitAlloc) ippiPyramidLayerDownInitAlloc_32f_C3R;
-                pyrDownFunc = (ippiPyramidLayerDown) ippiPyramidLayerDown_32f_C3R;
-                pyrFreeFunc = (ippiPyramidLayerDownFree) ippiPyramidLayerDownFree_32f_C3R;
-            }
-
-            if (pyrInitAllocFunc && pyrDownFunc && pyrFreeFunc)
-            {
-                float rate = 2.f;
-                IppiSize srcRoi = { src.cols, src.rows };
-                IppiPyramid *gPyr;
-                IppStatus ok = ippiPyramidInitAlloc(&gPyr, maxlevel + 1, srcRoi, rate);
-
-                Ipp16s iKernel[5] = { 1, 4, 6, 4, 1 };
-                Ipp32f fKernel[5] = { 1.f, 4.f, 6.f, 4.f, 1.f };
-                void* kernel = depth >= CV_32F ? (void*) fKernel : (void*) iKernel;
-
-                if (ok >= 0) ok = pyrInitAllocFunc((void**) &(gPyr->pState), srcRoi, rate, kernel, 5, IPPI_INTER_LINEAR);
-                if (ok >= 0)
-                {
-                    gPyr->pImage[0] = src.data;
-                    gPyr->pStep[0] = (int) src.step;
-                    gPyr->pRoi[0] = srcRoi;
-                    for( ; i <= maxlevel; i++ )
-                    {
-                        IppiSize dstRoi;
-                        ok = ippiGetPyramidDownROI(gPyr->pRoi[i-1], &dstRoi, rate);
-                        Mat& dst = _dst.getMatRef(i);
-                        dst.create(Size(dstRoi.width, dstRoi.height), type);
-                        gPyr->pImage[i] = dst.data;
-                        gPyr->pStep[i] = (int) dst.step;
-                        gPyr->pRoi[i] = dstRoi;
-
-                        if (ok >= 0) ok = pyrDownFunc(gPyr->pImage[i-1], gPyr->pStep[i-1], gPyr->pRoi[i-1],
-                                                      gPyr->pImage[i], gPyr->pStep[i], gPyr->pRoi[i], gPyr->pState);
-
-                        if (ok < 0)
-                        {
-                            pyrFreeFunc(gPyr->pState);
-                            return false;
-                        }
-                        else
-                        {
-                            CV_IMPL_ADD(CV_IMPL_IPP);
-                        }
-                    }
-                    pyrFreeFunc(gPyr->pState);
-                }
-                else
-                {
-                    ippiPyramidFree(gPyr);
-                    return false;
-                }
-                ippiPyramidFree(gPyr);
-            }
-            return true;
-        }
-        return false;
-    }
-#else
-    CV_UNUSED(_src); CV_UNUSED(_dst); CV_UNUSED(maxlevel); CV_UNUSED(borderType);
-#endif
-    return false;
-}
-}
-#endif
 
 void cv::buildPyramid( InputArray _src, OutputArrayOfArrays _dst, int maxlevel, int borderType )
 {
@@ -1550,11 +1617,6 @@ void cv::buildPyramid( InputArray _src, OutputArrayOfArrays _dst, int maxlevel, 
     _dst.create( maxlevel + 1, 1, 0 );
     _dst.getMatRef(0) = src;
 
-    int i=1;
-
-    CV_IPP_RUN(((IPP_VERSION_X100 >= 810) && ((borderType & ~BORDER_ISOLATED) == BORDER_DEFAULT && (!_src.isSubmatrix() || ((borderType & BORDER_ISOLATED) != 0)))),
-        ipp_buildpyramid( _src,  _dst,  maxlevel,  borderType));
-
-    for( ; i <= maxlevel; i++ )
+    for( int i = 1; i <= maxlevel; i++ )
         pyrDown( _dst.getMatRef(i-1), _dst.getMatRef(i), Size(), borderType );
 }

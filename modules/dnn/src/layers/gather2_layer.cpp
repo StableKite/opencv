@@ -5,7 +5,11 @@
 #include "../precomp.hpp"
 #include "layers_common.hpp"
 #include "../net_impl.hpp"
-//#include "../op_cuda.hpp"
+#include "../op_cuda.hpp"
+#include <atomic>
+#ifdef HAVE_CUDA
+#include "../cuda4dnn/primitives/gather.hpp"
+#endif
 //#include "../op_inf_engine.hpp"
 //#include "../ie_ngraph.hpp"
 //#include "../op_webnn.hpp"
@@ -54,33 +58,36 @@ static void gather(const Mat& data, const Mat& ind, Mat& out, int axis)
     }
     size_t dataStep = sliceSize * dataShape[axis];
     size_t outStep = sliceSize * indTotal;
-    volatile bool globOutOfRangeIdx = false;
+    std::atomic<bool> globOutOfRangeIdx(false);
 
     parallel_for_(Range(0, (int)indTotal), [&](const Range& r) {
-        int shape_a = dataShape[axis];
+        int64_t shape_a = dataShape[axis];
         const uchar* dataptr0 = data.data;
         uchar* outptr0 = out.data;
         const int32_t* ind32 = indType == CV_32S ? ind.ptr<int32_t>() : nullptr;
         const int64_t* ind64 = indType == CV_64S ? ind.ptr<int64_t>() : nullptr;
-        bool outOfRangeIdx = globOutOfRangeIdx;
+        bool outOfRangeIdx = globOutOfRangeIdx.load(std::memory_order_relaxed);
         for (int j = r.start; j < r.end && !outOfRangeIdx; j++) {
-            int k = ind32 ? (int)ind32[j] : (int)ind64[j];
-            uchar* outptr = outptr0 + j*sliceSize;
-            const uchar* dataptr = dataptr0;
-            for (size_t i = 0; i < nslices; i++, dataptr += dataStep, outptr += outStep) {
-                k += k < 0 ? shape_a : 0;
-                if (k < 0 || k >= shape_a) {
-                    outOfRangeIdx = true;
-                    break;
+            int64_t k = ind32 ? (int64_t)ind32[j] : ind64[j];
+            if (k < 0)
+                k += shape_a;
+            if (k < 0 || k >= shape_a) {
+                outOfRangeIdx = true;
+                break;
+            }
+            if (sliceSize > 0) {
+                uchar* outptr = outptr0 + (size_t)j * sliceSize;
+                const uchar* dataptr = dataptr0 + (size_t)k * sliceSize;
+                for (size_t i = 0; i < nslices; i++, dataptr += dataStep, outptr += outStep) {
+                    memcpy(outptr, dataptr, sliceSize);
                 }
-                memcpy(outptr, dataptr + k*sliceSize, sliceSize);
             }
         }
         if (outOfRangeIdx)
-            globOutOfRangeIdx = true;
+            globOutOfRangeIdx.store(true, std::memory_order_relaxed);
     }, std::min((double)indTotal, (double)sliceSize*nslices*indTotal/1e6));
 
-    if (globOutOfRangeIdx) {
+    if (globOutOfRangeIdx.load(std::memory_order_relaxed)) {
         CV_Error(Error::StsOutOfRange, "some of indices are outside of range");
     }
 }
@@ -96,8 +103,34 @@ public:
 
     virtual bool supportBackend(int backendId) CV_OVERRIDE
     {
+#ifdef HAVE_CUDA
+        if (backendId == DNN_BACKEND_CUDA) {
+            Net::Impl* netimpl_ = getNetImpl(this);
+            if (!netimpl_ || this->inputs.size() != 2)
+                return false;
+            // an intermediate arg has no type until the first forward; refuse only a known unsupported one
+            const int t = netimpl_->argData(this->inputs[0]).type;
+            const int it = netimpl_->argData(this->inputs[1]).type;
+            if (it >= 0 && it != CV_32S && it != CV_64S)
+                return false;
+            return t < 0 || isCudaNodeType(t);
+        }
+#endif
         return backendId == DNN_BACKEND_OPENCV;
     }
+
+#ifdef HAVE_CUDA
+    Ptr<BackendNode> initCUDA(void* context_,
+                              InputArrayOfArrays inputs_arr,
+                              InputArrayOfArrays) CV_OVERRIDE
+    {
+        auto context = reinterpret_cast<cuda4dnn::csl::CSLContext*>(context_);
+        if (inputs_arr.depth(0) == CV_Bool)
+            return make_cuda_node_bool<cuda4dnn::GatherOp>(std::move(context->stream), axis, context->error_flag);
+        return make_cuda_node_with_type<cuda4dnn::GatherOp>(preferableTarget, inputs_arr.type(0),
+                                                            std::move(context->stream), axis, context->error_flag);
+    }
+#endif
 
     MatShape getOutShape(const MatShape& dataShape, const MatShape& indShape) const
     {

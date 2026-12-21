@@ -46,6 +46,8 @@ using std::string;
 
 typedef std::unordered_map<std::string, int64_t> NamesHash;
 
+struct OpenVINOEngine;  // defined in net_impl_openvino_engine.cpp
+
 #ifdef HAVE_ONNXRUNTIME
 struct OrtNamesCache;
 
@@ -116,11 +118,14 @@ struct Net::Impl : public detail::NetImplBase
     bool fusion;
     bool isAsync;  // FIXIT: drop
     bool useWinograd;
+    bool useTF32;
     bool useKVCache = false;
 
     std::vector<int64> layersTimings;
 
     std::string modelFileName;
+    // Why an importer gave up on the model; empty for every net that loaded.
+    std::string importFailure;
     ModelFormat modelFormat;
     DataLayout originalLayout;
     // int onnx_opset;
@@ -131,10 +136,19 @@ struct Net::Impl : public detail::NetImplBase
     size_t totalLayers;
     std::vector<std::string> dimnames_vec;
     std::vector<ArgData> args;
+
+    // Dimensions the model declares, keyed by arg index; ArgData::shape is filled only at
+    // forward time. A symbolic dimension is its interned id, equal only to the same symbol.
+    std::map<int, MatShape> declaredShapes;
     std::vector<Mat> __tensors__;
     std::vector<int> bufidxs;
     std::vector<Mat> buffers;
+    std::vector<size_t> tempSizeMax;  // largest bytes per temporary
+    std::vector<size_t> tempSizePlanned;  // tempSizeMax at the last planning walk
     std::vector<Mat> scratchBufs;
+    // interior tensors kept alive for forward-to-layer
+    // See https://github.com/opencv/opencv/issues/26349
+    std::vector<Arg> pinnedArgs;
     std::vector<Ptr<Graph> > allgraphs;
     KVCacheManager kvCacheManager;
 
@@ -151,6 +165,7 @@ struct Net::Impl : public detail::NetImplBase
     bool enableFP16, haveFP16;
     bool prepared; // need to rerun graph transformations/optimizations
     bool finalized = false; // executors have been selected for the current backend/target
+    std::vector<MatShape> pinnedInputShapes;
 
     // Post-fusion (pre block-layout) snapshot so finalize() can re-run from a clean
     // state on a backend/target change; useBlockLayout() is destructive and must
@@ -288,31 +303,45 @@ struct Net::Impl : public detail::NetImplBase
 #ifdef HAVE_CUDA
     struct CudaInfo_t
     {
-        CudaInfo_t(cuda4dnn::csl::CSLContext ctxt, cuda4dnn::csl::Stream d2h_stream_)
+        CudaInfo_t(cuda4dnn::csl::CSLContext ctxt)
             : context(std::move(ctxt))
-            , d2h_stream(std::move(d2h_stream_))
-        {}
+        {
+            // zero-copy: kernels write it directly, the host reads it after the forward's sync
+            CUDA4DNN_CHECK_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&errorFlag), sizeof(int), cudaHostAllocMapped));
+            *errorFlag = 0;
+            CUDA4DNN_CHECK_CUDA(cudaHostGetDevicePointer(reinterpret_cast<void**>(&context.error_flag), errorFlag, 0));
+        }
+        ~CudaInfo_t() { cudaFreeHost(errorFlag); }
+        CudaInfo_t(const CudaInfo_t&) = delete;
+        CudaInfo_t& operator=(const CudaInfo_t&) = delete;
         cuda4dnn::csl::CSLContext context;
-        cuda4dnn::csl::Stream d2h_stream;
         cuda4dnn::csl::Workspace workspace;
+        int* errorFlag = nullptr;
     };
 
     std::unique_ptr<CudaInfo_t> cudaInfo;
 
-    void initCUDABackend(const std::vector<LayerPin>& blobsToKeep_);
+    void initCUDABackend();
 
     // New graph engine: per-Arg device-resident tensors owned directly by the net (no backend
-    // wrappers). Sized lazily via GpuMatND::fit() and reused across forwards. Dirty flags track
-    // which copy (host cv::Mat vs device GpuMatND) is authoritative so transfers happen only at
+    // wrappers). Sized lazily via UMat::fit() and reused across forwards. Dirty flags track
+    // which copy (host cv::Mat vs device UMat) is authoritative so transfers happen only at
     // CPU<->CUDA boundaries; intermediates stay device-resident across consecutive CUDA ops.
-    std::vector<cuda::GpuMatND> cudaArgBuffers;
+    std::vector<UMat> cudaArgBuffers;
     std::vector<uchar> cudaArgHostDirty;    // 1: host copy is authoritative -> needs H2D before device read
     std::vector<uchar> cudaArgDeviceDirty;  // 1: device copy is authoritative -> needs D2H before host read
+    std::vector<UMat> cudaTempBuffers;
+    bool cudaPoolTemps = false;
+    // the main graph's forward recorded as one CUDA Graph, and the input shapes it was recorded for
+    cudaGraphExec_t cudaGraphExec = nullptr;
+    std::vector<MatShape> cudaGraphInputShapes;
+    void cudaGraphReset();
 
     // Device element type for a host tensor (half for float tensors under the FP16 target).
     int cudaDeviceType(const Mat& hostMat) const;
     // Returns the device buffer for @p arg, fit() to the host Mat's shape and device type.
-    cuda::GpuMatND& getCudaArgBuffer(Arg arg, const Mat& hostMat);
+    UMat& getCudaArgBuffer(Arg arg, const Mat& hostMat);
+    UMat& cudaDeviceBuffer(Arg arg);
     void cudaSetHostDirty(Arg arg);       // mark host authoritative (e.g. after a CPU op wrote it)
     void cudaUploadArg(Arg arg, const Mat& hostMat);   // H2D if host dirty
     void cudaDownloadArg(Arg arg, Mat& hostMat);       // D2H if device dirty
@@ -335,6 +364,24 @@ struct Net::Impl : public detail::NetImplBase
     mutable std::vector<std::tuple<String, String, double>> ort_profile_data;  // (name, type, ms_per_run)
 #endif
 
+    // ENGINE_OPENVINO: set only for a model read with that engine, which then runs whole in
+    // OpenVINO. Declared in every build, so that the layout of Net::Impl does not depend on
+    // OPENCV_DNN_OPENVINO_ENGINE.
+    std::shared_ptr<OpenVINOEngine> ov_engine;
+#ifdef OPENCV_DNN_OPENVINO_ENGINE
+    // Without a target the model is compiled for OpenVINO's AUTO device. A target fixes the
+    // device instead: DNN_TARGET_CPU, _OPENCL, _OPENCL_FP16 and _NPU map to the OpenVINO CPU, GPU
+    // and NPU devices. Other targets, and devices that are not available, fall back to the CPU
+    // with a warning. A new device is compiled for on the next forward().
+    void setOpenVINOTarget(int targetId);
+    // compiles the model on first use, for AUTO or the device fixed by setOpenVINOTarget()
+    void finalizeOpenVINO();
+    void setOpenVINOInput(const Mat& blob, const std::string& name);
+    // Runs the model and hands copies of the named outputs to outBlobs, or of all outputs in
+    // model order if outNames is empty. An empty name selects the first output.
+    void forwardOpenVINO(OutputArrayOfArrays outBlobs, const std::vector<std::string>& outNames);
+#endif
+
     void allocateLayer(int lid, const LayersShapesMap& layersShapes);
 
     // TODO add getter
@@ -342,6 +389,7 @@ struct Net::Impl : public detail::NetImplBase
 
     virtual void fuseLayers(const std::vector<LayerPin>& blobsToKeep_);
     void enableWinograd(bool useWinograd_);
+    void enableTF32(bool useTF32_);
 
     void allocateLayers(const std::vector<LayerPin>& blobsToKeep_);
 
@@ -446,6 +494,7 @@ struct Net::Impl : public detail::NetImplBase
 
     Arg newConstArg(const std::string& name, const Mat& m);
     Arg newConstScalarArg(const std::string& name, int type, const void* value);
+    void aliasArg(const std::string& name, Arg arg); // adds a name for an existing Arg, e.g. a shared constant
     Arg newArg(const std::string& name, ArgKind kind, bool allowEmptyName=false);
     bool isConstArg(Arg arg) const;
     Mat& argTensor(Arg arg) const;
@@ -499,6 +548,9 @@ struct Net::Impl : public detail::NetImplBase
     // run the whole model, convenience wrapper
     void forwardWithMultipleOutputs(OutputArrayOfArrays outputBlobs,
                                     const std::vector<std::string>& outBlobNames);
+    // forward-to-layer: each name yields all outputs of the producing op
+    void forwardWithMultipleOutputsPerLayer(std::vector<std::vector<Mat> >& outputBlobs,
+                                            const std::vector<std::string>& outBlobNames);
     // try infer shapes; if some layers produce tensors with dynamic shapes, shape inference is impossible
     bool tryInferShapes(const std::vector<MatShape>& suggestedInpShapes,
                         const std::vector<MatType>& suggestedInpTypes,
@@ -535,8 +587,19 @@ struct Net::Impl : public detail::NetImplBase
     void inferShapes(bool symbolic);
     // sets certain buffer index for each intermediate argument (Arg)
     void assignBuffers();
-    // fuse batch norm, add bias and activation to convolution
-    void fuseBasic();
+    // Re-plans the temporaries by their recorded sizes when that saves enough memory.
+    bool replanBuffersBySize();
+    void pinInteriorArgs(const std::vector<Arg>& neededPins);
+    // collapse Reshape+InstanceNorm+Reshape+Mul+Add into InstanceNorm or GroupNormalization
+    void fuseInstanceNormAffine();
+    void fuseChains();
+    // fuseChains()'s chain pass limited to TransformLayout sinks; run
+    // after useBlockLayout(), which is what creates those nodes
+    void fuseTransformLayoutChains();
+    // collapse decomposed RMS normalization into one RMSNormalization layer
+    void fuseRMSNorm();
+    // replace Slices that together partition one axis with a single Split
+    void fuseSliceToSplit();
     // fuse ViT-style multi-head attention subgraphs
     void fuseAttention();
     // rewrite MatMul(A, const_B [, const_bias]) into Gemm so projection-style
@@ -546,10 +609,10 @@ struct Net::Impl : public detail::NetImplBase
     void fuseSharedInputGemm();
     // collapse redundant Reshape/Transpose chains
     void fuseReshapeTranspose();
+    // fold a scalar Mul/Div on an input into the consuming layer's own parameters
+    void fuseInputScalars();
     // absorb a last-two-dims Transpose into the consuming MatMul
     void fuseTransposeMatMul();
-    // fold a scalar Mul/Div before Softmax into Softmax::scale (CPU only)
-    void fuseScaleSoftmax();
     // replace constant sub-expressions with their results
 
     // widen FP16/BF16 constants to execution precision while the engine lacks half kernels
@@ -572,17 +635,22 @@ inline Net::Impl* getNetImpl(const LayerInfo* op)
     return reinterpret_cast<Net::Impl*>(op->netimpl);
 }
 
-Net readNetFromONNX2(const String&);
+Net readNetFromONNX2(const String&, bool mapExternalData);
 Net readNetFromONNX2(const char*, size_t);
 Net readNetFromONNX2(const std::vector<uchar>&);
 #ifdef HAVE_ONNXRUNTIME
 Net readNetFromONNX2_ORT(const String& onnxFile);
 #endif
+#ifdef OPENCV_DNN_OPENVINO_ENGINE
+Net readNetFromONNX2_OpenVINO(const String& onnxFile);
+#endif
 
 CV__DNN_INLINE_NS_END
 
+// residual (optional): added to the result in the same pass; see transform_layout_layer.cpp
 void transformLayout(const Mat& inp, Mat& out,
-                     DataLayout outlayout, DataLayout defaultLayout, int C0);
+                     DataLayout outlayout, DataLayout defaultLayout, int C0,
+                     const Mat& residual = Mat());
 
 }}  // namespace cv::dnn
 #endif  // __OPENCV_DNN_SRC_NET_IMPL_HPP__

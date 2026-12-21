@@ -8,9 +8,6 @@ from threading import Thread
 import queue
 
 from common import *
-from tf_text_graph_common import readTextMessage
-from tf_text_graph_ssd import createSSDGraph
-from tf_text_graph_faster_rcnn import createFasterRCNNGraph
 
 def help():
     print(
@@ -33,10 +30,6 @@ parser = argparse.ArgumentParser(add_help=False)
 parser.add_argument('--zoo', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'models.yml'),
                     help='An optional path to file with preprocessing parameters.')
 parser.add_argument('--input', help='Path to input image or video file. Skip this argument to capture frames from a camera.')
-parser.add_argument('--out_tf_graph', default='graph.pbtxt',
-                    help='For models from TensorFlow Object Detection API, you may '
-                         'pass a .config file which was used for training through --config '
-                         'argument. This way an additional .pbtxt file with TensorFlow graph will be created.')
 parser.add_argument('--thr', type=float, default=0.5, help='Confidence threshold')
 parser.add_argument('--nms', type=float, default=0.4, help='Non-maximum suppression threshold')
 parser.add_argument('--backend', default="default", type=str, choices=backends,
@@ -45,8 +38,7 @@ parser.add_argument('--backend', default="default", type=str, choices=backends,
                     "openvino: Intel's Deep Learning Inference Engine (https://software.intel.com/openvino-toolkit), "
                     "opencv: OpenCV implementation, "
                     "vkcom: VKCOM, "
-                    "cuda: CUDA, "
-                    "webnn: WebNN")
+                    "cuda: CUDA")
 parser.add_argument('--target', default="cpu", type=str, choices=targets,
                     help="Choose one of target computation devices: "
                     "cpu: CPU target (by default), "
@@ -77,20 +69,6 @@ if args.config is not None:
     args.config = findModel(args.config, args.config_sha1)
 if args.labels is not None:
     args.labels = findFile(args.labels)
-
-# If config specified, try to load it as TensorFlow Object Detection API's pipeline.
-config = readTextMessage(args.config)
-if 'model' in config:
-    print('TensorFlow Object Detection API config detected')
-    if 'ssd' in config['model'][0]:
-        print('Preparing text graph representation for SSD model: ' + args.out_tf_graph)
-        createSSDGraph(args.model, args.config, args.out_tf_graph)
-        args.config = args.out_tf_graph
-    elif 'faster_rcnn' in config['model'][0]:
-        print('Preparing text graph representation for Faster-RCNN model: ' + args.out_tf_graph)
-        createFasterRCNNGraph(args.model, args.config, args.out_tf_graph)
-        args.config = args.out_tf_graph
-
 
 # Load names of classes
 labels = None
@@ -209,9 +187,8 @@ def postprocess(frame, outs):
         print('Unknown postprocessing method: ' + args.postprocessing)
         exit()
 
-    # NMS is used inside Region layer only on DNN_BACKEND_OPENCV for another backends we need NMS in sample
-    # or NMS is required if number of outputs > 1
-    if len(outNames) > 1 or args.postprocessing == 'yolov4' or (args.postprocessing == 'yolov8' or args.postprocessing == 'yolov5') and args.backend != cv.dnn.DNN_BACKEND_OPENCV:
+    # NMS is required if number of outputs > 1 or for YOLO models without embedded NMS
+    if len(outNames) > 1 or args.postprocessing in ('yolov4', 'yolov8', 'yolov5'):
         indices = []
         classIds = np.array(classIds)
         boxes = np.array(boxes)
@@ -222,7 +199,8 @@ def postprocess(frame, outs):
             conf = confidences[class_indices]
             box  = boxes[class_indices].tolist()
             nms_indices = cv.dnn.NMSBoxes(box, conf, confThreshold, nmsThreshold)
-            indices.extend(class_indices[nms_indices])
+            if len(nms_indices) > 0:
+                indices.extend(class_indices[nms_indices])
     else:
         indices = np.arange(0, len(classIds))
 

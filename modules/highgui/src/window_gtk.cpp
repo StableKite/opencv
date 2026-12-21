@@ -42,6 +42,14 @@
 #include "precomp.hpp"
 #include "backend.hpp"
 
+#if defined(__clang__)
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#pragma clang diagnostic ignored "-Wcast-function-type-strict"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic ignored "-Wpragmas"
+#pragma GCC diagnostic ignored "-Wcast-function-type-strict"
+#endif
+
 #if defined (HAVE_GTK)
 
 #include <gtk/gtk.h>
@@ -903,6 +911,11 @@ namespace
             CV_Error(cv::Error::OpenGlApiCallError, "OpenGL context is not initialized");
             return FALSE;
         }
+        const int scale = gtk_widget_get_scale_factor(GTK_WIDGET(area));
+        glViewport(0, 0,
+                   gtk_widget_get_allocated_width(GTK_WIDGET(area)) * scale,
+                   gtk_widget_get_allocated_height(GTK_WIDGET(area)) * scale);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         if(window->glDrawCallback) {
             window->glDrawCallback(window->glDrawData);
         }
@@ -1995,11 +2008,11 @@ static gboolean icvOnMouse( GtkWidget *widget, GdkEvent *event, gpointer user_da
             break;
 #endif //GTK_VERSION3_4
         case GDK_SCROLL_LEFT:  cv_event = cv::EVENT_MOUSEHWHEEL;
-            /* FALLTHRU */
+            [[fallthrough]];
         case GDK_SCROLL_UP:    flags |= ~0xffff;
             break;
         case GDK_SCROLL_RIGHT: cv_event = cv::EVENT_MOUSEHWHEEL;
-            /* FALLTHRU */
+            [[fallthrough]];
         case GDK_SCROLL_DOWN:  flags |= (((int)1 << 16));
             break;
         default: ;

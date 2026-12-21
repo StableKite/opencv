@@ -20,7 +20,7 @@ Please read the [contribution guidelines](https://github.com/opencv/opencv/wiki/
 #### Summary of the guidelines:
 
 * One pull request per issue;
-* Choose the right base branch;
+* Choose the right base branch: all work goes to `5.x`; `4.x` no longer accepts new patches ([announcement](https://github.com/opencv/opencv/issues/31466));
 * Include tests and documentation;
 * Clean up "oops" commits before submitting;
 * Follow the [coding style guide](https://github.com/opencv/opencv/wiki/Coding_Style_Guide).
@@ -32,5 +32,5 @@ Please read the [contribution guidelines](https://github.com/opencv/opencv/wiki/
 * [Follow OpenCV on LinkedIn](https://linkedin.com/company/opencv/) for daily posts showing the state-of-the-art in computer vision & AI
 * [Apply to be an OpenCV Volunteer](https://form.jotform.com/232745316792159) to help organize events and online campaigns as well as amplify them
 * [Follow OpenCV on Mastodon](https://mastodon.social/@opencv) in the Fediverse
-* [Follow OpenCV on Twitter](https://twitter.com/opencvlive)
+* [Follow OpenCV on X](https://x.com/opencvofficial)
 * [OpenCV.ai](https://opencv.ai): Computer Vision and AI development services from the OpenCV team.

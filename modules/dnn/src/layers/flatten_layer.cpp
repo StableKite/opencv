@@ -136,19 +136,7 @@ public:
             outputShapeVec.push_back((int)inner);
         }
         else {
-            CV_Assert(endAxis >= startAxis && endAxis <= numAxes);
-
-            size_t flattenedDimensionSize = total(inputs[0], startAxis, endAxis + 1);
-
-            for (int i = 0; i < startAxis; i++)
-            {
-                outputShapeVec.push_back(inputs[0][i]);
-            }
-            outputShapeVec.push_back(flattenedDimensionSize);
-            for (size_t i = endAxis + 1; i < numAxes; i++)
-            {
-                outputShapeVec.push_back(inputs[0][i]);
-            }
+            outputShapeVec = inputs[0].flatten(startAxis, endAxis);
         }
 
         outputs.resize(inputs.size(), outputShapeVec);
@@ -286,8 +274,8 @@ public:
     ) override
     {
         auto context = reinterpret_cast<csl::CSLContext*>(context_);
-        std::vector<cuda::GpuMatND> inputs;
-        inputs_.getGpuMatNDVector(inputs);
+        std::vector<UMat> inputs;
+        inputs_.getUMatVector(inputs);
         int depth = CV_MAT_DEPTH(inputs[0].type());
         if (depth == CV_Bool)
             return make_cuda_node_bool<cuda4dnn::ReshapeOp>(std::move(context->stream));

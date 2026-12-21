@@ -12,12 +12,16 @@ ocv_add_dispatched_file_force_all("layers/cpu_kernels/conv_winograd_f63" AVX AVX
 ocv_add_dispatched_file_force_all("layers/cpu_kernels/fast_gemm_kernels" AVX AVX2 NEON LASX RVV)
 ocv_add_dispatched_file("layers/cpu_kernels/conv2_depthwise" AVX AVX2 NEON NEON_FP16)
 ocv_add_dispatched_file("layers/cpu_kernels/conv2_kernels" AVX AVX2 NEON NEON_FP16)
-ocv_add_dispatched_file_force_all("int8layers/conv2_int8_kernels" AVX2 RVV)
+ocv_add_dispatched_file("layers/cpu_kernels/conv2_deconv" AVX AVX2 NEON)
+ocv_add_dispatched_file("int8layers/conv2_int8_kernels" AVX2 RVV AVX_VNNI AVX512_CLX)
+ocv_add_dispatched_file("int8layers/matmul_int8_kernels" AVX2 AVX_VNNI AVX512_CLX NEON_DOTPROD)
 ocv_add_dispatched_file("layers/cpu_kernels/activation_kernels" AVX AVX2 NEON NEON_FP16)
-ocv_add_dispatched_file_force_all("layers/cpu_kernels/reduce2_kernels" AVX AVX2 NEON RVV LASX)
-ocv_add_dispatched_file_force_all("layers/cpu_kernels/transpose_kernels" AVX AVX2 NEON RVV LASX)
+ocv_add_dispatched_file("layers/cpu_kernels/flash_attention" AVX2)
+# no AVX: below AVX2 the intrinsics are 128-bit and the baseline copy runs faster
+ocv_add_dispatched_file("layers/cpu_kernels/fast_gemm_thin" AVX2 NEON RVV LASX)
+ocv_add_dispatched_file("layers/cpu_kernels/matmulnbits_kernels" AVX2 AVX512_SKX NEON)
 ocv_add_dispatched_file_force_all("layers/cpu_kernels/gridsample_kernels" AVX AVX2 NEON RVV LASX)
-ocv_add_dispatched_file_force_all("layers/cpu_kernels/nary_eltwise_kernels" AVX AVX2 NEON RVV LASX)
+ocv_add_dispatched_file_force_all("dnn_utils" AVX AVX2 AVX512_SKX AVX512_ICL NEON RVV LASX)
 
 ocv_add_module(dnn opencv_core opencv_imgproc opencv_geometry OPTIONAL opencv_imgcodecs WRAP python java objc js)
 
@@ -93,10 +97,6 @@ endif()
 if(HAVE_CUDA)
   ocv_warnings_disable(CMAKE_CXX_FLAGS -Wundef)
 endif()
-if(NOT HAVE_CXX11)
-  ocv_warnings_disable(CMAKE_CXX_FLAGS -Wno-undef)  # LANG_CXX11 from protobuf files
-endif()
-
 if(APPLE_FRAMEWORK)
   ocv_warnings_disable(CMAKE_CXX_FLAGS -Wshorten-64-to-32)
 endif()
@@ -138,7 +138,7 @@ if(WITH_ONNXRUNTIME)
   if(DOWNLOAD_ONNXRUNTIME OR DOWNLOAD_ONNXRUNTIME_GPU)
     set(_ort_download_requested ON)
     set(_ort_download_forced ON)
-  elseif(NOT HAVE_ONNXRUNTIME)
+  elseif(NOT HAVE_ONNX)
     set(_ort_download_requested ON)
     message(STATUS "DNN: ONNX Runtime was not found in system paths, attempting to download prebuilt package")
   endif()
@@ -407,13 +407,12 @@ if(HAVE_PROTOBUF)
   ocv_target_compile_definitions(${the_module} PRIVATE "HAVE_PROTOBUF=1")
 
   if(PROTOBUF_UPDATE_FILES)
-    file(GLOB proto_files "${CMAKE_CURRENT_LIST_DIR}/src/tensorflow/*.proto" "${CMAKE_CURRENT_LIST_DIR}/src/onnx/opencv-onnx.proto")
+    file(GLOB proto_files "${CMAKE_CURRENT_LIST_DIR}/src/onnx/opencv-onnx.proto")
     if(CMAKE_VERSION VERSION_LESS "3.13.0")
-      set(PROTOBUF_GENERATE_CPP_APPEND_PATH ON) # required for tensorflow
       protobuf_generate_cpp(fw_srcs fw_hdrs ${proto_files})
     else()
       protobuf_generate(
-        APPEND_PATH # required for tensorflow
+        APPEND_PATH
         LANGUAGE cpp
         IMPORT_DIRS ${Protobuf_IMPORT_DIRS}
         OUT_VAR fw_srcs
@@ -425,9 +424,9 @@ if(HAVE_PROTOBUF)
       list(FILTER fw_hdrs INCLUDE REGEX ".+\.h$")
     endif()
   else()
-    file(GLOB fw_srcs "${CMAKE_CURRENT_LIST_DIR}/misc/tensorflow/*.cc" "${CMAKE_CURRENT_LIST_DIR}/misc/onnx/opencv-onnx.pb.cc")
-    file(GLOB fw_hdrs "${CMAKE_CURRENT_LIST_DIR}/misc/tensorflow/*.h" "${CMAKE_CURRENT_LIST_DIR}/misc/onnx/opencv-onnx.pb.h")
-    set(fw_inc "${CMAKE_CURRENT_LIST_DIR}/misc/tensorflow" "${CMAKE_CURRENT_LIST_DIR}/misc/onnx")
+    file(GLOB fw_srcs "${CMAKE_CURRENT_LIST_DIR}/misc/onnx/opencv-onnx.pb.cc")
+    file(GLOB fw_hdrs "${CMAKE_CURRENT_LIST_DIR}/misc/onnx/opencv-onnx.pb.h")
+    set(fw_inc "${CMAKE_CURRENT_LIST_DIR}/misc/onnx")
   endif()
 endif()
 
@@ -507,6 +506,7 @@ endif()
 # CPU SGEMM accelerator (asm/intrinsic kernels) and the wasm scalar fallback
 # offers no benefit for the JS bindings build that produces opencv.js.
 set(HAVE_MLAS 0)
+set(MLAS_EXTERNAL_OBJECTS "")
 # Reset status flags + arch booleans
 foreach(_v OPENCV_DNN_MLAS_ENABLED OPENCV_DNN_MLAS_SKIP_REASON
            MLAS_X86_64 MLAS_X86 MLAS_ARM MLAS_ARM64 MLAS_POWER
@@ -514,10 +514,17 @@ foreach(_v OPENCV_DNN_MLAS_ENABLED OPENCV_DNN_MLAS_SKIP_REASON
            MLAS_HAS_ASM MLAS_HAS_POWER10 MLAS_HAS_RISCV64_RVV)
   unset(${_v} CACHE)
 endforeach()
-if(NOT EMSCRIPTEN)
+ocv_option(OPENCV_DNN_MLAS "Use the vendored MLAS kernels (SGEMM, FlashAttention)" ON)
+if(NOT OPENCV_DNN_MLAS)
+  set(OPENCV_DNN_MLAS_SKIP_REASON "OPENCV_DNN_MLAS=OFF" CACHE INTERNAL "" FORCE)
+elseif(NOT EMSCRIPTEN)
   add_subdirectory("${OpenCV_SOURCE_DIR}/3rdparty/mlas" "${CMAKE_BINARY_DIR}/3rdparty/mlas")
 endif()
 if(HAVE_MLAS)
+  if(MLAS_EXTERNAL_OBJECTS)
+    # Older CMake versions do not propagate GENERATED from the MLAS directory.
+    set_source_files_properties(${MLAS_EXTERNAL_OBJECTS} PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+  endif()
   add_definitions(-DHAVE_MLAS=1)
   list(APPEND include_dirs ${MLAS_INCLUDE_DIRS})
   message(STATUS "DNN: MLAS (vendored) enabled.")
@@ -546,23 +553,40 @@ set(dnn_plugin_srcs ${dnn_srcs} ${dnn_int_hdrs})
 ocv_list_filterout_ex(dnn_plugin_srcs
     "/src/dnn.cpp$|/src/dnn_utils.cpp$|/src/dnn_read.cpp$|/src/registry.cpp$|/src/backend.cpp$"
     # importers
-    "/src/(onnx|tensorflow)/|/src/protobuf_io.cpp$"
+    "/src/onnx/"
     # executors
     "/src/(cuda|cuda4dnn|ocl4dnn|vkcom|webnn)/"
 )
 
+set(dnn_openvino_plugin OFF)
+if("openvino" IN_LIST DNN_PLUGIN_LIST OR DNN_PLUGIN_LIST STREQUAL "all")
+  set(dnn_openvino_plugin ON)
+endif()
+
+# DNN_BACKEND_INFERENCE_ENGINE: built into opencv_dnn, or as the OpenVINO plugin
 ocv_option(OPENCV_DNN_OPENVINO "Build with OpenVINO support (2021.4+)" (TARGET ocv.3rdparty.openvino))
 if(TARGET ocv.3rdparty.openvino AND OPENCV_DNN_OPENVINO)
   if(NOT HAVE_OPENVINO AND NOT HAVE_NGRAPH)
     message(FATAL_ERROR "DNN: Inference Engine is not supported without enabled 'nGraph'. Check build configuration.")
   endif()
-  if("openvino" IN_LIST DNN_PLUGIN_LIST OR DNN_PLUGIN_LIST STREQUAL "all")
+  if(dnn_openvino_plugin)
     # plugin doesn't support PCH, separate directory scope is necessary
     # opencv_world requires absolute path
     add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/misc/plugin/openvino" "${CMAKE_CURRENT_BINARY_DIR}/dnn_plugin_openvino")
   elseif(NOT OPENCV_DNN_BUILTIN_BACKEND)
     list(APPEND dnn_runtime_libs ocv.3rdparty.openvino)
   endif()
+endif()
+
+# ENGINE_OPENVINO, independent of the backend above: it links OpenVINO into opencv_dnn without the
+# backend's definitions, so it builds with the backend built in, as a plugin or turned off. It is
+# off by default next to the plugin, which is there so that opencv_dnn does not need OpenVINO.
+ocv_option(OPENCV_DNN_OPENVINO_ENGINE "Build ENGINE_OPENVINO (links OpenVINO into opencv_dnn)"
+           (TARGET ocv.3rdparty.openvino_runtime AND NOT dnn_openvino_plugin)
+           VISIBLE_IF TARGET ocv.3rdparty.openvino_runtime)
+if(TARGET ocv.3rdparty.openvino_runtime AND OPENCV_DNN_OPENVINO_ENGINE)
+  list(APPEND dnn_runtime_libs ocv.3rdparty.openvino_runtime)
+  set(dnn_openvino_engine ON)
 endif()
 
 set(OPENCV_DNN_BACKEND_DEFAULT "" CACHE STRING "Default backend used by the DNN module (DNN_BACKEND_OPENCV if empty)")
@@ -600,6 +624,18 @@ ocv_add_perf_tests(${dnn_runtime_libs}
     FILES Src ${perf_srcs}
     FILES Include ${perf_hdrs}
 )
+
+# not on ocv.3rdparty.openvino: the OpenVINO plugin and opencv_test_dnn link it as well.
+# No TARGET check for the module: in opencv_world builds opencv_dnn is not a target, and
+# ocv_target_compile_definitions() passes the definition on to opencv_world.
+if(dnn_openvino_engine)
+  ocv_target_compile_definitions(${the_module} PRIVATE OPENCV_DNN_OPENVINO_ENGINE)
+  foreach(tgt opencv_test_dnn opencv_perf_dnn)
+    if(TARGET ${tgt})
+      ocv_target_compile_definitions(${tgt} PRIVATE OPENCV_DNN_OPENVINO_ENGINE)
+    endif()
+  endforeach()
+endif()
 
 if(DNN_ENABLE_PLUGINS)
   ocv_target_compile_definitions(${the_module} PRIVATE ENABLE_PLUGINS)

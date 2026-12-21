@@ -1415,7 +1415,8 @@ static bool ocl_threshold( InputArray _src, OutputArray _dst, InputArray _mask, 
     if ( isDisabled ||
         !(thresh_type == THRESH_BINARY || thresh_type == THRESH_BINARY_INV || thresh_type == THRESH_TRUNC ||
           thresh_type == THRESH_TOZERO || thresh_type == THRESH_TOZERO_INV) ||
-        (!doubleSupport && depth == CV_64F))
+        (!doubleSupport && depth == CV_64F) ||
+        depth > CV_64F)
         return false;
 
     const char * const thresholdMap[] = { "THRESH_BINARY", "THRESH_BINARY_INV", "THRESH_TRUNC",
@@ -1481,6 +1482,10 @@ double cv::threshold( InputArray _src, OutputArray _dst, double thresh, double m
     type &= ~THRESH_DRYRUN;
 
     Mat src = _src.getMat();
+    // A 0D Mat holds one element but has no rows, and ThresholdRunner splits the work by rows.
+    // View it as 1x1, like the other imgproc functions do.
+    if (src.dims == 0)
+        src = src.reshape(0, 1);
 
     if (!isDisabled)
         _dst.create( src.size(), src.type() );
@@ -1630,6 +1635,11 @@ double cv::thresholdWithMask( InputArray _src, InputOutputArray _dst, InputArray
 
     Mat src = _src.getMat();
     Mat mask = _mask.getMat();
+    // see cv::threshold: view 0D inputs as 1x1 for the row-based ThresholdRunner
+    if (src.dims == 0)
+        src = src.reshape(0, 1);
+    if (mask.dims == 0)
+        mask = mask.reshape(0, 1);
 
     if (!isDisabled)
         _dst.create( src.size(), src.type() );
@@ -1674,10 +1684,10 @@ double cv::thresholdWithMask( InputArray _src, InputOutputArray _dst, InputArray
                 int v = type == THRESH_BINARY ? (ithresh >= 255 ? 0 : imaxval) :
                         type == THRESH_BINARY_INV ? (ithresh >= 255 ? imaxval : 0) :
                         /*type == THRESH_TRUNC ? imaxval :*/ 0;
-                dst.setTo(v);
+                dst.setTo(v, mask);
             }
             else
-                src.copyTo(dst);
+                src.copyTo(dst, mask);
             return thresh;
         }
 
@@ -1705,10 +1715,10 @@ double cv::thresholdWithMask( InputArray _src, InputOutputArray _dst, InputArray
                 int v = type == THRESH_BINARY ? (ithresh >= SHRT_MAX ? 0 : imaxval) :
                 type == THRESH_BINARY_INV ? (ithresh >= SHRT_MAX ? imaxval : 0) :
                 /*type == THRESH_TRUNC ? imaxval :*/ 0;
-                dst.setTo(v);
+                dst.setTo(v, mask);
             }
             else
-                src.copyTo(dst);
+                src.copyTo(dst, mask);
             return thresh;
         }
         thresh = ithresh;
@@ -1736,10 +1746,10 @@ double cv::thresholdWithMask( InputArray _src, InputOutputArray _dst, InputArray
                 int v = type == THRESH_BINARY ? (ithresh >= (int)USHRT_MAX ? 0 : imaxval) :
                         type == THRESH_BINARY_INV ? (ithresh >= (int)USHRT_MAX ? imaxval : 0) :
                   /*type == THRESH_TRUNC ? imaxval :*/ 0;
-                dst.setTo(v);
+                dst.setTo(v, mask);
             }
             else
-                src.copyTo(dst);
+                src.copyTo(dst, mask);
             return thresh;
         }
         thresh = ithresh;
@@ -1829,7 +1839,25 @@ void cv::adaptiveThreshold( InputArray _src, OutputArray _dst, double maxValue,
         const uchar* mdata = mean.ptr(i);
         uchar* ddata = dst.ptr(i);
 
-        for( j = 0; j < size.width; j++ )
+        j = 0;
+#if CV_SIMD128
+        {
+            const v_int16x8 vth = v_setall_s16((short)std::min(std::max(-idelta, -256), 256));
+            const v_uint8x16 vmax = v_setall_u8(imaxval);
+            const v_uint8x16 vinv = v_setall_u8(type == cv::THRESH_BINARY_INV ? 0xFF : 0);
+            for( ; j <= size.width - 16; j += 16 )
+            {
+                v_uint16x8 s0, s1, m0, m1;
+                v_expand(v_load(sdata + j), s0, s1);
+                v_expand(v_load(mdata + j), m0, m1);
+                v_int16x8 d0 = v_reinterpret_as_s16(v_sub_wrap(s0, m0));
+                v_int16x8 d1 = v_reinterpret_as_s16(v_sub_wrap(s1, m1));
+                v_uint8x16 gt = v_pack_b(v_reinterpret_as_u16(v_gt(d0, vth)), v_reinterpret_as_u16(v_gt(d1, vth)));
+                v_store(ddata + j, v_and(vmax, v_xor(gt, vinv)));
+            }
+        }
+#endif
+        for( ; j < size.width; j++ )
             ddata[j] = tab[sdata[j] - mdata[j] + 255];
     }
 }

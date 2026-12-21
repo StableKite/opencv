@@ -372,6 +372,32 @@ enum FloodFillFlags {
     FLOODFILL_MASK_ONLY   = 1 << 17
 };
 
+/** @brief Porter-Duff compositing operators used by cv::alphaComposite.
+
+The names and the semantics follow [W3C Compositing and Blending Level 1](https://www.w3.org/TR/compositing-1/),
+which is also what Cairo and Skia implement. Every operator is a pair of per-pixel weights
+\f$F_a\f$ (applied to the overlay, the *source*) and \f$F_b\f$ (applied to the background, the
+*destination*), combined in premultiplied alpha space:
+\f[C_o = C_s F_a + C_b F_b, \qquad \alpha_o = \alpha_s F_a + \alpha_b F_b\f]
+The weights are listed below for each operator in terms of the source alpha \f$\alpha_s\f$ and the
+destination alpha \f$\alpha_b\f$.
+*/
+enum AlphaCompositeOperations {
+    ALPHA_COMPOSITE_CLEAR     = 0,  //!< \f$F_a = 0\f$, \f$F_b = 0\f$. Erases both images.
+    ALPHA_COMPOSITE_SOURCE    = 1,  //!< \f$F_a = 1\f$, \f$F_b = 0\f$. Keeps the overlay only (W3C `copy`).
+    ALPHA_COMPOSITE_DEST      = 2,  //!< \f$F_a = 0\f$, \f$F_b = 1\f$. Keeps the background only.
+    ALPHA_COMPOSITE_OVER      = 3,  //!< \f$F_a = 1\f$, \f$F_b = 1 - \alpha_s\f$. Draws the overlay on top (W3C `source-over`).
+    ALPHA_COMPOSITE_DEST_OVER = 4,  //!< \f$F_a = 1 - \alpha_b\f$, \f$F_b = 1\f$. Draws the overlay underneath.
+    ALPHA_COMPOSITE_IN        = 5,  //!< \f$F_a = \alpha_b\f$, \f$F_b = 0\f$. Keeps the overlay where the background is opaque.
+    ALPHA_COMPOSITE_DEST_IN   = 6,  //!< \f$F_a = 0\f$, \f$F_b = \alpha_s\f$. Keeps the background where the overlay is opaque.
+    ALPHA_COMPOSITE_OUT       = 7,  //!< \f$F_a = 1 - \alpha_b\f$, \f$F_b = 0\f$. Keeps the overlay where the background is transparent.
+    ALPHA_COMPOSITE_DEST_OUT  = 8,  //!< \f$F_a = 0\f$, \f$F_b = 1 - \alpha_s\f$. Keeps the background where the overlay is transparent.
+    ALPHA_COMPOSITE_ATOP      = 9,  //!< \f$F_a = \alpha_b\f$, \f$F_b = 1 - \alpha_s\f$. Draws the overlay on top, clipped to the background's shape.
+    ALPHA_COMPOSITE_DEST_ATOP = 10, //!< \f$F_a = 1 - \alpha_b\f$, \f$F_b = \alpha_s\f$. Draws the background on top, clipped to the overlay's shape.
+    ALPHA_COMPOSITE_XOR       = 11, //!< \f$F_a = 1 - \alpha_b\f$, \f$F_b = 1 - \alpha_s\f$. Keeps the non-overlapping parts of both.
+    ALPHA_COMPOSITE_PLUS      = 12  //!< \f$F_a = 1\f$, \f$F_b = 1\f$. Adds the two, clamped (W3C `lighter`, Cairo `OPERATOR_ADD`).
+};
+
 //! @} imgproc_misc
 
 //! @addtogroup imgproc_shape
@@ -421,7 +447,8 @@ enum RetrievalModes {
 
 //! the contour approximation algorithm
 enum ContourApproximationModes {
-    /** TBD */
+    /** Outputs Freeman chain codes instead of contour points. The output uses `CV_8SC1` and is
+    experimental, so its representation may change in a future release. */
     CHAIN_CODE            = 0,
     /** stores absolutely all the contour points. That is, any 2 subsequent points (x1,y1) and
     (x2,y2) of the contour will be either horizontal, vertical or diagonal neighbors, that is,
@@ -434,7 +461,9 @@ enum ContourApproximationModes {
     CHAIN_APPROX_TC89_L1   = 3,
     /** applies one of the flavors of the Teh-Chin chain approximation algorithm @cite TehChin89 */
     CHAIN_APPROX_TC89_KCOS = 4,
-    /** TBD */
+    /** Uses the link-runs contour extraction algorithm. Prefer cv::findContoursLinkRuns() for
+    new code: using this mode through cv::findContours() is deprecated. If hierarchy is
+    requested, `mode` must be `RETR_CCOMP`; otherwise, `mode` is ignored. `offset` is ignored. */
     LINK_RUNS              = 5
 };
 
@@ -863,7 +892,12 @@ enum ColorConversionCodes {
     COLOR_RGBA2YUV_YUNV = COLOR_RGBA2YUV_YUY2, //!< synonym to YUY2
     COLOR_BGRA2YUV_YUNV = COLOR_BGRA2YUV_YUY2, //!< synonym to YUY2
 
-    COLOR_COLORCVT_MAX  = 155
+    COLOR_BGR2Oklab     = 155, //!< [8U/32F] convert RGB/BGR to perceptual Oklab, @ref color_convert_rgb_oklab "color conversions"
+    COLOR_RGB2Oklab     = 156, //!< [8U/32F]
+    COLOR_Oklab2BGR     = 157, //!< [8U/32F]
+    COLOR_Oklab2RGB     = 158, //!< [8U/32F]
+
+    COLOR_COLORCVT_MAX  = 159
 };
 
 //! @addtogroup imgproc_shape
@@ -1184,7 +1218,7 @@ kernels are generated (see #Sobel). The filters are normally passed to #sepFilte
 @param ky Output matrix of column filter coefficients. It has the type ktype .
 @param dx Derivative order in respect of x.
 @param dy Derivative order in respect of y.
-@param ksize Aperture size. It can be FILTER_SCHARR, 1, 3, 5, or 7.
+@param ksize Aperture size. It can be FILTER_SCHARR, or an odd number not larger than 31 (1, 3, 5, and 7 are the typical choices).
 @param normalize Flag indicating whether to normalize (scale down) the filter coefficients or not.
 Theoretically, the coefficients should have the denominator \f$=2^{ksize*2-dx-dy-2}\f$. If you are
 going to filter floating-point images, you are likely to use the normalized kernels. But if you
@@ -1244,10 +1278,10 @@ In-place operation is supported.
 
 @note The median filter uses #BORDER_REPLICATE internally to cope with border pixels, see #BorderTypes
 
-@param src input 1-, 3-, or 4-channel image; when ksize is 3 or 5, the image depth should be
-CV_8U, CV_16U, or CV_32F, for larger aperture sizes, it can only be CV_8U.
+@param src Input image. CV_8U supports any channel count. With ksize 3 or 5, CV_16U and CV_32F
+1-, 3-, or 4-channel images are also supported.
 @param dst destination array of the same size and type as src.
-@param ksize aperture linear size; it must be odd and greater than 1, for example: 3, 5, 7 ...
+@param ksize aperture linear size; it must be odd and positive, for example: 1, 3, 5, 7 ... (ksize = 1 returns the image unchanged)
 @sa  bilateralFilter, blur, boxFilter, GaussianBlur
  */
 CV_EXPORTS_W void medianBlur( InputArray src, OutputArray dst, int ksize );
@@ -1513,7 +1547,7 @@ The second case corresponds to a kernel of:
     8-bit input images it will result in truncated derivatives.
 @param dx order of the derivative x.
 @param dy order of the derivative y.
-@param ksize size of the extended Sobel kernel; it must be 1, 3, 5, or 7.
+@param ksize size of the extended Sobel kernel; it must be odd and not larger than 31 (1, 3, 5, and 7 are the typical choices).
 @param scale optional scale factor for the computed derivative values; by default, no scaling is
 applied (see #getDerivKernels for details).
 @param delta optional delta value that is added to the results prior to storing them in dst.
@@ -1597,7 +1631,7 @@ with the following \f$3 \times 3\f$ aperture:
 @param dst Destination image of the same size and the same number of channels as src .
 @param ddepth Desired depth of the destination image, see @ref filter_depths "combinations".
 @param ksize Aperture size used to compute the second-derivative filters. See #getDerivKernels for
-details. The size must be positive and odd.
+details. The size must be positive, odd, and not larger than 31 (1, 3, 5, and 7 are the typical choices).
 @param scale Optional scale factor for the computed Laplacian values. By default, no scaling is
 applied. See #getDerivKernels for details.
 @param delta Optional delta value that is added to the results prior to storing them in dst .
@@ -1635,6 +1669,10 @@ largest value is used to find initial segments of strong edges. See
 \f$=\sqrt{(dI/dx)^2 + (dI/dy)^2}\f$ should be used to calculate the image gradient magnitude (
 L2gradient=true ), or whether the default \f$L_1\f$ norm \f$=|dI/dx|+|dI/dy|\f$ is enough (
 L2gradient=false ).
+For efficiency, when L2gradient=true the implementation compares the squared
+gradient magnitude \f$(dI/dx)^2 + (dI/dy)^2\f$ against the squared thresholds
+instead of computing the square root; the resulting edge map is the same as if
+the \f$L_2\f$ norm were computed directly.
  */
 CV_EXPORTS_W void Canny( InputArray image, OutputArray edges,
                          double threshold1, double threshold2,
@@ -1653,6 +1691,10 @@ Finds edges in an image using the Canny algorithm with custom image gradient.
 \f$=\sqrt{(dI/dx)^2 + (dI/dy)^2}\f$ should be used to calculate the image gradient magnitude (
 L2gradient=true ), or whether the default \f$L_1\f$ norm \f$=|dI/dx|+|dI/dy|\f$ is enough (
 L2gradient=false ).
+For efficiency, when L2gradient=true the implementation compares the squared
+gradient magnitude \f$(dI/dx)^2 + (dI/dy)^2\f$ against the squared thresholds
+instead of computing the square root; the resulting edge map is the same as if
+the \f$L_2\f$ norm were computed directly.
  */
 CV_EXPORTS_W void Canny( InputArray dx, InputArray dy,
                          OutputArray edges,
@@ -1669,7 +1711,7 @@ of the formulae in the cornerEigenValsAndVecs description.
 @param dst Image to store the minimal eigenvalues. It has the type CV_32FC1 and the same size as
 src .
 @param blockSize Neighborhood size (see the details on #cornerEigenValsAndVecs ).
-@param ksize Aperture parameter for the Sobel operator.
+@param ksize Aperture parameter for the Sobel operator. It can be #FILTER_SCHARR, or an odd number not larger than 31 (1, 3, 5, and 7 are the typical choices).
 @param borderType Pixel extrapolation method. See #BorderTypes. #BORDER_WRAP is not supported.
  */
 CV_EXPORTS_W void cornerMinEigenVal( InputArray src, OutputArray dst,
@@ -1691,7 +1733,7 @@ Corners in the image can be found as the local maxima of this response map.
 @param dst Image to store the Harris detector responses. It has the type CV_32FC1 and the same
 size as src .
 @param blockSize Neighborhood size (see the details on #cornerEigenValsAndVecs ).
-@param ksize Aperture parameter for the Sobel operator.
+@param ksize Aperture parameter for the Sobel operator. It can be #FILTER_SCHARR, or an odd number not larger than 31 (1, 3, 5, and 7 are the typical choices).
 @param k Harris detector free parameter. See the formula above.
 @param borderType Pixel extrapolation method. See #BorderTypes. #BORDER_WRAP is not supported.
  */
@@ -1724,7 +1766,7 @@ The output of the function can be used for robust edge or corner detection.
 @param src Input single-channel 8-bit or floating-point image.
 @param dst Image to store the results. It has the same size as src and the type CV_32FC(6) .
 @param blockSize Neighborhood size (see details below).
-@param ksize Aperture parameter for the Sobel operator.
+@param ksize Aperture parameter for the Sobel operator. It can be #FILTER_SCHARR, or an odd number not larger than 31 (1, 3, 5, and 7 are the typical choices).
 @param borderType Pixel extrapolation method. See #BorderTypes. #BORDER_WRAP is not supported.
 
 @sa  cornerMinEigenVal, cornerHarris, preCornerDetect
@@ -1751,9 +1793,9 @@ The corners can be found as local maximums of the functions, as shown below:
     Mat corner_mask = corners == dilated_corners;
 @endcode
 
-@param src Source single-channel 8-bit of floating-point image.
+@param src Source single-channel 8-bit or floating-point image.
 @param dst Output image that has the type CV_32F and the same size as src .
-@param ksize %Aperture size of the Sobel .
+@param ksize Aperture size of the Sobel operator; it must be odd and not larger than 31 (1, 3, 5, and 7 are the typical choices).
 @param borderType Pixel extrapolation method. See #BorderTypes. #BORDER_WRAP is not supported.
  */
 CV_EXPORTS_W void preCornerDetect( InputArray src, OutputArray dst, int ksize,
@@ -2091,11 +2133,152 @@ src.size(), fx, and fy; the type of dst is the same as of src.
 \f[\texttt{(double)dsize.height/src.rows}\f]
 @param interpolation interpolation method, see #InterpolationFlags
 
+@note `src` may also be an N-D tensor or `std::vector<Mat>`/`std::vector<UMat>` -- see the
+@ref resize(InputArray,OutputArray,const ResizeParams&) overload below.
+
 @sa  warpAffine, warpPerspective, remap
  */
 CV_EXPORTS_W void resize( InputArray src, OutputArray dst,
                           Size dsize, double fx = 0, double fy = 0,
                           int interpolation = INTER_LINEAR );
+
+/** @brief Coordinate mapping convention used to align source and destination samples during resize.
+
+#ResizeCoord::PIXEL_CENTER is classic #resize's convention; the others are ONNX Resize's
+`coordinate_transformation_mode` values. All of them are resolved while the interpolation tables
+are built, so they all run the same kernels at the same speed. #INTER_AREA is the exception: its
+decimation geometry is tied to #ResizeCoord::PIXEL_CENTER, so it accepts no other mode.
+
+@note The bit-exact kernels behind #INTER_NEAREST_EXACT and #INTER_LINEAR_EXACT exist only for
+#ResizeCoord::PIXEL_CENTER, so those two flags are rejected with any other mode.
+
+@note #ResizeCoord::HALF_PIXEL_SYMMETRIC needs the true scale -- pass it via
+@ref cv::ResizeParams::fx "ResizeParams::fx" / @ref cv::ResizeParams::fy "ResizeParams::fy".
+#ResizeCoord::ALIGN_CORNERS uses only the input and output sizes, as ONNX defines it.
+*/
+enum class ResizeCoord
+{
+    PIXEL_CENTER = 0,       //!< OpenCV's fixed pixel-center formula (default, matches classic #resize)
+    HALF_PIXEL,             //!< ONNX Resize "half_pixel": `src = (dst + 0.5) * scale - 0.5`
+    PYTORCH_HALF_PIXEL,     //!< ONNX Resize "pytorch_half_pixel": #ResizeCoord::HALF_PIXEL, but `src = 0` when the output axis has length 1
+    ALIGN_CORNERS,          //!< ONNX Resize "align_corners": `src = dst * (srcLen-1)/(dstLen-1)`
+    ASYMMETRIC,             //!< ONNX Resize "asymmetric": `src = dst * scale`
+    TF_HALF_PIXEL_FOR_NN,   //!< ONNX Resize "tf_half_pixel_for_nn": `src = (dst + 0.5) * scale`
+    HALF_PIXEL_SYMMETRIC    //!< ONNX Resize "half_pixel_symmetric"; see @ref ResizeCoord note
+};
+
+/** @brief Index-rounding rule used by #cv::INTER_NEAREST in non-default coordinate modes.
+
+Applies when @ref cv::ResizeParams::coordMode "ResizeParams::coordMode" is not
+#ResizeCoord::PIXEL_CENTER; matches ONNX Resize's `nearest_mode` attribute. #ResizeCoord::PIXEL_CENTER
+always rounds down, which is what classic #resize does.
+
+The source coordinate is computed as ONNX Resize defines it, dividing by the scale, and a tie is
+only a coordinate whose fractional part is exactly 0.5: with `f = floor(x)`,
+#ResizeNearest::ROUND_PREFER_FLOOR picks `f + (x - f > 0.5)` and #ResizeNearest::ROUND_PREFER_CEIL
+picks `f + (x - f >= 0.5)`. The index is then clamped to the image.
+*/
+enum class ResizeNearest
+{
+    FLOOR = 0,          //!< always round down
+    CEIL,               //!< always round up
+    ROUND_PREFER_CEIL,  //!< round to nearest, ties go up
+    ROUND_PREFER_FLOOR  //!< round to nearest, ties go down (ONNX Resize's default)
+};
+
+/** @brief Parameters of the struct-based and batched #resize overload.
+
+Collects the output geometry and every interpolation flag in one place, like
+@ref cv::dnn::Image2BlobParams, so that #resize does not need a growing argument list.
+
+@sa resize
+*/
+struct CV_EXPORTS_W_SIMPLE ResizeParams
+{
+    CV_WRAP ResizeParams();
+
+    /** @brief Constructs the parameters from the output geometry.
+    @param dsize output spatial size, see @ref dsize.
+    @param fx horizontal scale factor, see @ref fx.
+    @param fy vertical scale factor, see @ref fy.
+    @param interpolation interpolation method, see @ref interpolation.
+    */
+    CV_WRAP ResizeParams(Size dsize, double fx = 0, double fy = 0, int interpolation = INTER_LINEAR);
+
+    //! output spatial size: the height/width of the last two dimensions for a batch, or of the whole
+    //! image for a single 2D input. When empty, it is computed from #fx and #fy, which then must be
+    //! positive.
+    CV_PROP_RW Size dsize;
+
+    //! scale factor along the horizontal axis; when it equals 0, it is computed as
+    //! `(double)dsize.width/src.cols`. For a @ref coordMode other than #ResizeCoord::PIXEL_CENTER,
+    //! pass the scale you already know (an ONNX "scales" input, say): dividing a floored @ref dsize
+    //! back out only recovers it when @ref dsize was itself `round(srcSize * scale)`.
+    CV_PROP_RW double fx;
+
+    //! scale factor along the vertical axis; see @ref fx.
+    CV_PROP_RW double fy;
+
+    //! interpolation method, see #InterpolationFlags. #INTER_NEAREST_EXACT and
+    //! #INTER_LINEAR_EXACT ask for the bit-exact kernels and need #ResizeCoord::PIXEL_CENTER.
+    CV_PROP_RW int interpolation;
+
+    //! coordinate mapping convention; see #ResizeCoord
+    CV_PROP_RW ResizeCoord coordMode;
+
+    //! index-rounding rule for #INTER_NEAREST; see #ResizeNearest
+    CV_PROP_RW ResizeNearest nearestMode;
+
+    //! Keys cubic coefficient for #INTER_CUBIC (ONNX `cubic_coeff_a`). Default -0.75, which is
+    //! what classic #resize uses.
+    CV_PROP_RW float cubicCoeffA;
+
+    //! Zero-weight the taps that fall outside the image and renormalise the rest, instead of
+    //! replicating the edge sample (ONNX `exclude_outside`). Only #INTER_CUBIC and #INTER_LANCZOS4
+    //! are affected: with two taps the two rules agree.
+    CV_PROP_RW bool excludeOutside;
+
+    //! apply antialiasing filter when downscaling (not yet implemented)
+    CV_PROP_RW bool antialias;
+
+    //! precision/speed hint, consistent with #warpAffine/#warpPerspective/#remap/#cvtColor.
+    //! Reserved -- resize has no approximate path yet.
+    CV_PROP_RW AlgorithmHint hint;
+};
+
+/** @overload
+
+Accepts the same three `src` kinds, picked at runtime from `src.kind()`:
+
+- a single 2D image;
+- an N-D tensor (`dims >= 3`): the leading dimensions are batch axes and the last two are height and
+  width. Every plane is resized to the same size, so the interpolation tables are computed once and
+  shared by the whole batch;
+- a `std::vector<Mat>`/`std::vector<UMat>`, whose elements may differ in size. Tables are shared
+  between the elements that happen to have the same size. C++ only, not usable from Python.
+
+A batch is scheduled as one unit rather than image by image: its rows are split into groups of
+about equal estimated work, which depends on the interpolation and the scale as well as on the
+output size, so the threads are used evenly whether it holds two large images or hundreds of small
+ones. A single image is scheduled by the same rule.
+
+@ref ResizeParams::coordMode "coordMode", @ref ResizeParams::nearestMode "nearestMode",
+@ref ResizeParams::cubicCoeffA "cubicCoeffA" and @ref ResizeParams::excludeOutside "excludeOutside"
+only change the interpolation tables, so every combination of them runs at the same speed.
+
+@note A `std::vector<UMat>` is resized element by element on the OpenCL device; the shared tables
+and the single parallel loop apply to the two host-memory kinds.
+
+@note A batch always runs OpenCV's own kernels: a custom HAL takes whole images only, so using it
+would give up both the shared tables and the even split. With such a HAL installed (IPP, for
+instance) a batch can therefore differ from the same images resized one at a time, by however
+much the two kernels round differently.
+
+@param src input image, N-D batch tensor, or `std::vector<Mat>`/`std::vector<UMat>` (see above).
+@param dst output image or batch, matching `src`'s kind; see #resize.
+@param params output geometry and interpolation parameters, see @ref ResizeParams.
+*/
+CV_EXPORTS_W void resize( InputArray src, OutputArray dst, const ResizeParams& params );
 
 /** @brief Applies an affine transformation to an image.
 
@@ -2113,7 +2296,8 @@ operate in-place.
 @param dsize size of the output image.
 @param flags combination of interpolation methods (see #InterpolationFlags) and the optional
 flag #WARP_INVERSE_MAP that means that M is the inverse transformation (
-\f$\texttt{dst}\rightarrow\texttt{src}\f$ ).
+\f$\texttt{dst}\rightarrow\texttt{src}\f$ ). #INTER_LINEAR_EXACT and #INTER_NEAREST_EXACT are not
+supported by this function.
 @param borderMode pixel extrapolation method (see #BorderTypes); when
 borderMode=#BORDER_TRANSPARENT, it means that the pixels in the destination image corresponding to
 the "outliers" in the source image are not modified by the function.
@@ -2150,8 +2334,11 @@ and then put in the formula above instead of M. The function cannot operate in-p
 @param dsize size of the output image.
 @param flags combination of interpolation methods (#INTER_LINEAR or #INTER_NEAREST) and the
 optional flag #WARP_INVERSE_MAP, that sets M as the inverse transformation (
-\f$\texttt{dst}\rightarrow\texttt{src}\f$ ).
-@param borderMode pixel extrapolation method (#BORDER_CONSTANT or #BORDER_REPLICATE).
+\f$\texttt{dst}\rightarrow\texttt{src}\f$ ). #INTER_LINEAR_EXACT and #INTER_NEAREST_EXACT are not
+supported by this function.
+@param borderMode pixel extrapolation method (see #BorderTypes); when
+borderMode=#BORDER_TRANSPARENT, it means that the pixels in the destination image corresponding to
+the "outliers" in the source image are not modified by the function.
 @param borderValue value used in case of a constant border; by default, it equals 0.
 @param hint Implementation modification flags. Set #ALGO_HINT_APPROX to use FP16 precision (if available)
 for linear calculation for faster speed. See #AlgorithmHint.
@@ -2184,6 +2371,11 @@ repeated remap calls that reuse the same map. Performance gains vary by hardware
 and are typically modest; measure before converting. In the converted case,
 \f$map_1\f$ contains pairs (cvFloor(x),
 cvFloor(y)) and \f$map_2\f$ contains indices in a table of interpolation coefficients.
+
+For absolute maps (without WARP_RELATIVE_MAP), the map values are coordinates in the source image,
+where integer values are pixel centers: the center of the top-left pixel is (0,0), the center of the
+next pixel to its right is (1,0), and so on. For example, with #INTER_LINEAR the source point
+(0.5,0) lies halfway between the two leftmost top-row pixels and averages them.
 
 This function cannot operate in-place.
 
@@ -2378,19 +2570,16 @@ computes the corresponding coordinates in the source image (that is, in the orig
 \text{newCameraMatrix}\\
 x  \leftarrow (u - {c'}_x)/{f'}_x  \\
 y  \leftarrow (v - {c'}_y)/{f'}_y  \\
-
 \\\text{Undistortion}
 \\\scriptsize{\textit{though equation shown is for radial undistortion, function implements cv::undistortPoints()}}\\
 r^2  \leftarrow x^2 + y^2 \\
 \theta \leftarrow \frac{1 + k_1 r^2 + k_2 r^4 + k_3 r^6}{1 + k_4 r^2 + k_5 r^4 + k_6 r^6}\\
 x' \leftarrow \frac{x}{\theta} \\
 y'  \leftarrow \frac{y}{\theta} \\
-
 \\\text{Rectification}\\
 {[X\,Y\,W]} ^T  \leftarrow R*[x' \, y' \, 1]^T  \\
 x''  \leftarrow X/W  \\
 y''  \leftarrow Y/W  \\
-
 \\\text{cameraMatrix}\\
 map_x(u,v)  \leftarrow x'' f_x + c_x  \\
 map_y(u,v)  \leftarrow y'' f_y + c_y
@@ -2426,12 +2615,24 @@ void initInverseRectificationMap( InputArray cameraMatrix, InputArray distCoeffs
                            InputArray R, InputArray newCameraMatrix,
                            const Size& size, int m1type, OutputArray map1, OutputArray map2 );
 
-//! initializes maps for #remap for wide-angle
-CV_EXPORTS
+/** @brief Initializes maps for #remap for wide-angle camera images.
+
+@param cameraMatrix Input 3x3 camera matrix \f$A=\vecthreethree{f_x}{0}{c_x}{0}{f_y}{c_y}{0}{0}{1}\f$.
+@param distCoeffs Input vector of distortion coefficients of 4, 5, 8, 12 or 14 elements.
+@param imageSize Size of the source image.
+@param destImageWidth Width of the destination image.
+@param m1type Type of the first output map. Can be CV_32FC1, CV_32FC2 or CV_16SC2, see #convertMaps.
+@param map1 The first output map for #remap.
+@param map2 The second output map for #remap (empty when @p m1type is CV_32FC2).
+@param projType Projection type, see #UndistortTypes.
+@param alpha Optional projection parameter in range [0, 1).
+@return Computed scale factor for the projection map.
+ */
+CV_EXPORTS_W
 float initWideAngleProjMap(InputArray cameraMatrix, InputArray distCoeffs,
                            Size imageSize, int destImageWidth,
                            int m1type, OutputArray map1, OutputArray map2,
-                           enum UndistortTypes projType = PROJ_SPHERICAL_EQRECT, double alpha = 0);
+                           UndistortTypes projType = PROJ_SPHERICAL_EQRECT, double alpha = 0);
 inline
 float initWideAngleProjMap(InputArray cameraMatrix, InputArray distCoeffs,
                            Size imageSize, int destImageWidth,
@@ -2631,21 +2832,42 @@ up-right or rotated rectangular region of the image in a constant time, for exam
 It makes possible to do a fast blurring or fast block correlation with a variable window size, for
 example. In case of multi-channel images, sums for each channel are accumulated independently.
 
+@anchor integral_depths
+Supported depth combinations:
+Input depth (src.depth()) | sdepth    | sqdepth
+--------------------------|-----------|---------------------------
+CV_8U                     | -1/CV_32S | -1/CV_32S/CV_32F/CV_64F
+CV_8U                     | CV_32F    | -1/CV_32F/CV_64F
+CV_8U                     | CV_64F    | -1/CV_64F
+CV_16U/CV_16S             | -1/CV_64F | -1/CV_64F
+CV_32F                    | CV_32F    | -1/CV_32F/CV_64F
+CV_32F                    | -1/CV_64F | -1/CV_64F
+CV_64F                    | -1/CV_64F | -1/CV_64F
+
+When sdepth is -1, it means CV_32S for CV_8U input and CV_64F otherwise. When sqdepth is -1, it
+means CV_64F. Other combinations raise an error, except in the OpenCL case below.
+
+@note When src is CV_8UC1, sum is a UMat, OpenCL is used and tilted is not requested, any sdepth and
+sqdepth from CV_32S, CV_32F and CV_64F are accepted (CV_64F needs a device with double precision
+support). Without OpenCL, the combinations missing from the table raise an error, so portable
+code should stick to the table.
+
 As a practical example, the next figure shows the calculation of the integral of a straight
 rectangle Rect(4,4,3,2) and of a tilted rectangle Rect(5,1,2,3) . The selected pixels in the
 original image are shown, as well as the relative pixels in the integral images sum and tilted .
 
 ![integral calculation example](pics/integral.png)
 
-@param src input image as \f$W \times H\f$, 8-bit or floating-point (32f or 64f).
+@param src input image as \f$W \times H\f$, 8-bit, 16-bit or floating-point (32f or 64f).
 @param sum integral image as \f$(W+1)\times (H+1)\f$ , 32-bit integer or floating-point (32f or 64f).
-@param sqsum integral image for squared pixel values; it is \f$(W+1)\times (H+1)\f$, double-precision
-floating-point (64f) array.
+@param sqsum integral image for squared pixel values; it is \f$(W+1)\times (H+1)\f$ array of depth
+sqdepth (double-precision floating-point (64f) by default).
 @param tilted integral for the image rotated by 45 degrees; it is \f$(W+1)\times (H+1)\f$ array with
 the same data type as sum.
 @param sdepth desired depth of the integral and the tilted integral images, CV_32S, CV_32F, or
-CV_64F.
-@param sqdepth desired depth of the integral image of squared pixel values, CV_32F or CV_64F.
+CV_64F; see @ref integral_depths "combinations".
+@param sqdepth desired depth of the integral image of squared pixel values, CV_32S, CV_32F or
+CV_64F; see @ref integral_depths "combinations".
  */
 CV_EXPORTS_AS(integral3) void integral( InputArray src, OutputArray sum,
                                         OutputArray sqsum, OutputArray tilted,
@@ -2855,7 +3077,7 @@ CV_EXPORTS_W double threshold( InputArray src, OutputArray dst,
 If the mask is not empty, dst *must* be of the same size and type as src, so that
 outliers pixels are left as-is
 
-@param src input array (multiple-channel, 8-bit or 32-bit floating point).
+@param src input array (multiple-channel, CV_8U, CV_16S, CV_16U, CV_32F or CV_64F).
 @param dst output array of the same size  and type and the same number of channels as src.
 @param mask optional mask (same size as src, 8-bit).
 @param thresh threshold value.
@@ -3474,6 +3696,52 @@ CV_EXPORTS int floodFill( InputOutputArray image,
 //! @param weights2 It has a type of CV_32FC1 and the same size with src1.
 //! @param dst It is created if it does not have the same size and type with src1.
 CV_EXPORTS_W void blendLinear(InputArray src1, InputArray src2, InputArray weights1, InputArray weights2, OutputArray dst);
+
+/** @brief Composites two images according to their alpha channels, using a Porter-Duff operator.
+
+The default operator, #ALPHA_COMPOSITE_OVER, draws overlay on top of background and blends the two
+according to overlay's alpha channel, so that partially-transparent pixels mix smoothly into the
+background with no fringing at the edges. This is what is usually wanted when pasting an RGBA
+sprite, an antialiased glyph or a segmentation mask onto a picture. The other operators of
+#AlphaCompositeOperations select the rest of the Porter-Duff set, for instance
+#ALPHA_COMPOSITE_ATOP to clip the overlay to the background's shape, or #ALPHA_COMPOSITE_DEST_OUT
+to punch a hole in the background.
+
+Only the compositing operator is configurable. The blend mode is always *normal*: the overlay's
+color is taken as-is and is never mixed with the background's color the way the separable blend
+modes of the same specification (multiply, screen, overlay, darken, and so on) do. Blend modes are
+a separate axis and are not implemented here.
+
+All operators are evaluated in premultiplied alpha space, where each one reduces to a pair of
+per-pixel weights \f$F_a\f$, \f$F_b\f$ listed in #AlphaCompositeOperations:
+\f[C_o = C_s F_a + C_b F_b, \qquad \alpha_o = \alpha_s F_a + \alpha_b F_b\f]
+with \f$C_s, \alpha_s\f$ taken from overlay and \f$C_b, \alpha_b\f$ from background. Inputs that
+carry straight (unassociated) alpha are premultiplied on entry and the result is un-premultiplied
+on exit. Both steps reuse #cvtColor with #COLOR_RGBA2mRGBA and #COLOR_mRGBA2RGBA, so alphaComposite
+follows exactly the same alpha conventions as those conversions.
+
+@param overlay 8-bit 4-channel image (RGBA or BGRA; channel order does not matter as long as it
+matches background) acting as the source of the operator; must be the same size as background.
+@param background 8-bit 3-channel or 4-channel image acting as the destination of the operator. A
+4-channel background contributes its own alpha to the blend, using the same straight/premultiplied
+convention as overlay, and dst has 4 channels holding the composited alpha \f$\alpha_o\f$. A
+3-channel background is taken to be fully opaque (\f$\alpha_b = 1\f$) and dst has 3 channels;
+since such a dst cannot store \f$\alpha_o\f$, the alpha is dropped and the premultiplied color is
+written, which is what Cairo does when the target surface has no alpha channel. Operators whose
+result is not opaque (#ALPHA_COMPOSITE_CLEAR, #ALPHA_COMPOSITE_OUT, #ALPHA_COMPOSITE_XOR and
+others) therefore darken toward black on a 3-channel background; pass a 4-channel background to
+keep the alpha.
+@param dst output image, created with the same size and type as background. It may be the same
+array as background.
+@param op compositing operator, one of #AlphaCompositeOperations.
+@param premultiplied false (the default) if overlay's alpha (and background's, when it has one) is
+straight/unassociated, as produced by e.g. `imread(..., IMREAD_UNCHANGED)`; true if it is already
+premultiplied, which skips the internal conversion.
+
+@sa cvtColor, COLOR_RGBA2mRGBA, COLOR_mRGBA2RGBA, blendLinear, addWeighted
+*/
+CV_EXPORTS_W void alphaComposite(InputArray overlay, InputArray background, OutputArray dst,
+                                 int op = ALPHA_COMPOSITE_OVER, bool premultiplied = false);
 
 //! @} imgproc_misc
 
@@ -4310,8 +4578,17 @@ public:
     /** @brief loads default font */
     CV_WRAP FontFace();
     /** @brief loads font at the specified path or with specified name.
-       @param fontPathOrName either path to the custom font or the name of embedded font: "sans", "italic" or "uni".
-          Empty fontPathOrName means the default embedded font.
+       @param fontPathOrName either path to a custom font file (.ttf/.otf, optionally gzip-compressed)
+          or the name of one of the built-in font slots:
+          - "sans": the default font (Rubik, always compiled in);
+          - "italic": Rubik Italic, compiled in only if OpenCV was built with WITH_ITALICFONT=ON;
+            otherwise it can be provided with setBuiltinFont(), and if it is not available,
+            "italic" silently resolves to "sans";
+          - "uni": WenQuanYi Micro Hei (CJK), compiled in only with WITH_UNIFONT=ON; otherwise
+            provide it with setBuiltinFont(), or loading fails.
+          The built-in slots also serve as the fallback chain: characters missing from the
+          user's font are taken from "sans", then "italic", then "uni".
+          Empty fontPathOrName means the default embedded font ("sans").
     */
     CV_WRAP FontFace(const String& fontPathOrName);
 
@@ -4329,6 +4606,23 @@ public:
     */
     CV_WRAP bool setInstance(const std::vector<int>& params);
     CV_WRAP bool getInstance(CV_OUT std::vector<int>& params) const;
+
+    /** @brief Provides or replaces one of the built-in font slots with an external font file.
+        @param fontName the slot: "sans", "italic" or "uni".
+        @param fontPath path to a .ttf/.otf font (optionally gzip-compressed, e.g. `.ttf.gz`).
+          An empty path restores the compiled-in font of that slot (if any), otherwise the slot
+          becomes empty.
+        @return false if the slot name is unknown or the font file cannot be loaded (the
+          registry is left unchanged).
+
+        This is the way to get CJK text or a true italic when OpenCV is built without
+        WITH_UNIFONT / WITH_ITALICFONT (the defaults), e.g.
+        `cv::FontFace::setBuiltinFont("uni", "/usr/share/fonts/NotoSansCJK-Regular.ttc")`.
+        The registered font participates in the automatic fallback chain like the compiled-in
+        one would. The change is global (all threads) and applies to FontFace objects created
+        afterwards; existing FontFace objects keep the font they were created with.
+    */
+    CV_WRAP static bool setBuiltinFont(const String& fontName, const String& fontPath);
 
     struct Impl;
 

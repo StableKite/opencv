@@ -50,6 +50,7 @@ Mat getDefaultNewCameraMatrix( InputArray _cameraMatrix, Size imgsize,
                                bool centerPrincipalPoint )
 {
     Mat cameraMatrix = _cameraMatrix.getMat();
+    CV_Assert( cameraMatrix.size() == Size(3, 3) );
     if( !centerPrincipalPoint && cameraMatrix.type() == CV_64F )
         return cameraMatrix;
 
@@ -284,7 +285,7 @@ static void undistortPointsInternal( const Mat& _src, Mat& _dst, const Mat& _cam
                     double x_proj = xd*fx + cx;
                     double y_proj = yd*fy + cy;
 
-                    error = sqrt( std::pow(x_proj - u, 2) + std::pow(y_proj - v, 2) );
+                    error = std::sqrt( std::pow(x_proj - u, 2) + std::pow(y_proj - v, 2) );
                 }
                 if (error > prevError) {
                     alpha *= .5;

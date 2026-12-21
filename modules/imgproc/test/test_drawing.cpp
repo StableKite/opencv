@@ -41,6 +41,7 @@
 //M*/
 
 #include "test_precomp.hpp"
+#include "opencv2/core/utils/filesystem.hpp"
 
 namespace opencv_test { namespace {
 
@@ -755,13 +756,26 @@ typedef struct TextProp
     bool italic;
 } TextProp;
 
-#ifdef HAVE_UNIFONT // there are other tests for text drawing, so the functionality is tested anyway,
-                    // but this test needs concrete unicode font to compare the printed text
-                    // (including CJK characters) with the reference picture from the database
+// External fonts for the "italic" and "uni" built-in slots, shipped in opencv_extra
+// and registered for the whole test run by test_main.cpp (see registerExternalTestFonts).
+static string externalTestFont(const char* slot)
+{
+    const char* fname = strcmp(slot, "italic") == 0 ? "Rubik-Italic.ttf.gz" : "WenQuanYiMicroHei.ttf.gz";
+    string path = TS::ptr()->get_data_path() + "../highgui/drawing/" + fname;
+    if (!utils::fs::exists(path))
+        throw SkipTestException(string("font is missing in opencv_extra: ") + path);
+    return path;
+}
+
+// The reference picture was rendered with Rubik Italic as the "italic" font and
+// WenQuanYi Micro Hei as the "uni" (CJK) font. Neither is compiled into OpenCV by
+// default (WITH_ITALICFONT / WITH_UNIFONT are OFF); the external copies from
+// opencv_extra reproduce the picture 1:1.
 TEST(Drawing, ttf_text)
 {
     string ts_data_path = TS::ptr()->get_data_path();
-    string custom_font_path = ts_data_path + "../highgui/drawing/";
+    externalTestFont("italic");
+    externalTestFont("uni");
 
     FontFace sans("sans");
     FontFace italic("italic");
@@ -858,7 +872,66 @@ TEST(Drawing, ttf_text)
     EXPECT_LT(cv::norm(refimg, img, NORM_L1), 6500);
 #endif
 }
+
+// Re-registers the external test fonts when a test that unregistered them finishes.
+struct ExternalTestFontsGuard
+{
+    ~ExternalTestFontsGuard()
+    {
+        FontFace::setBuiltinFont("italic", externalTestFont("italic"));
+        FontFace::setBuiltinFont("uni", externalTestFont("uni"));
+    }
+};
+
+TEST(Drawing, builtin_font_slots)
+{
+    string italic_font = externalTestFont("italic"), uni_font = externalTestFont("uni");
+    ExternalTestFontsGuard guard;
+
+    EXPECT_FALSE(FontFace::setBuiltinFont("no-such-slot", ""));
+    EXPECT_FALSE(FontFace::setBuiltinFont("uni", "no-such-file.ttf"));
+
+    // back to the compiled-in state: only the fonts selected at build time
+    ASSERT_TRUE(FontFace::setBuiltinFont("italic", ""));
+    ASSERT_TRUE(FontFace::setBuiltinFont("uni", ""));
+    {
+        // "italic" always resolves to some font: the compiled-in Rubik Italic if any,
+        // otherwise the upright "sans" (so FONT_ITALIC in the legacy API keeps working)
+        FontFace italic("italic");
+#ifdef HAVE_ITALICFONT
+        EXPECT_EQ(italic.getName(), "italic");
+#else
+        EXPECT_EQ(italic.getName(), "sans");
 #endif
+        FontFace uni;
+#ifdef HAVE_UNIFONT
+        EXPECT_TRUE(uni.set("uni"));
+#else
+        EXPECT_FALSE(uni.set("uni"));
+#endif
+    }
+    Mat img(60, 300, CV_8UC3, Scalar::all(255));
+    FontFace sans("sans");
+    Rect r_before = getTextSize(img.size(), "打印文字", Point(10, 40), sans, 30, 400, PUT_TEXT_ALIGN_LEFT);
+
+    // register the external CJK font: it now serves both as "uni" and as a fallback for "sans"
+    ASSERT_TRUE(FontFace::setBuiltinFont("uni", uni_font));
+    FontFace uni("uni");
+    EXPECT_EQ(uni.getName(), "uni");
+    Rect r_after = getTextSize(img.size(), "打印文字", Point(10, 40), sans, 30, 400, PUT_TEXT_ALIGN_LEFT);
+#ifndef HAVE_UNIFONT
+    // without the CJK font the characters were not covered and measured as '?'
+    EXPECT_NE(r_before.width, r_after.width);
+#else
+    EXPECT_EQ(r_before.width, r_after.width);
+#endif
+    putText(img, "打印文字", Point(10, 40), Scalar(0, 0, 0), sans, 30, 400, PUT_TEXT_ALIGN_LEFT);
+    EXPECT_LT(mean(img)[0], 255.0); // something has been drawn
+
+    ASSERT_TRUE(FontFace::setBuiltinFont("italic", italic_font));
+    FontFace italic("italic");
+    EXPECT_EQ(italic.getName(), "italic");
+}
 
 // Experiment (not a regression test): render Arabic + Devanagari with FiraGO,
 // which covers both scripts, and dump a PNG for visual inspection.
@@ -1351,6 +1424,92 @@ TEST(Imgproc_Drawing, arrowedLine_tipLength_validation)
 
     // Overflow ratio (tipLength > 1.0)
     EXPECT_THROW(cv::arrowedLine(img, pt1, pt2, cv::Scalar(255, 255, 255), 1, 8, 0, 1.5), cv::Exception);
+}
+
+// The hierarchy is given by the caller. A hierarchy that is shorter than the contours, a link that points
+// outside of it and a loop of links used to read outside of the hierarchy or to never end.
+static std::vector<std::vector<Point> > makeFourSquares()
+{
+    std::vector<std::vector<Point> > contours;
+    for (int i = 0; i < 4; i++)
+    {
+        const int x = 1 + 4 * i;
+        contours.push_back({Point(x, 1), Point(x + 2, 1), Point(x + 2, 3), Point(x, 3)});
+    }
+    return contours;
+}
+
+TEST(Drawing, drawContours_hierarchy_shorter_than_contours)
+{
+    Mat img = Mat::zeros(20, 20, CV_8UC1);
+    const std::vector<std::vector<Point> > contours = makeFourSquares();
+    const std::vector<Vec4i> too_short(2, Vec4i(-1, -1, -1, -1));
+
+    EXPECT_THROW(drawContours(img, contours, -1, Scalar(255), 1, LINE_8, too_short, 1), cv::Exception);
+    EXPECT_THROW(drawContours(img, contours, 3, Scalar(255), 1, LINE_8, too_short, 1), cv::Exception);
+}
+
+TEST(Drawing, drawContours_hierarchy_link_outside)
+{
+    Mat img = Mat::zeros(20, 20, CV_8UC1);
+    const std::vector<std::vector<Point> > contours = makeFourSquares();
+
+    std::vector<Vec4i> hierarchy(4, Vec4i(-1, -1, -1, -1));
+    hierarchy[0] = Vec4i(-1, -1, 9, -1);    // the first child is record 9
+    EXPECT_THROW(drawContours(img, contours, -1, Scalar(255), 1, LINE_8, hierarchy, 1), cv::Exception);
+
+    hierarchy[0] = Vec4i(-1, -1, -1, -1);
+    hierarchy[1] = Vec4i(-1, -1, -1, 9);    // the parent is record 9
+    EXPECT_THROW(drawContours(img, contours, 1, Scalar(255), 1, LINE_8, hierarchy, 1), cv::Exception);
+}
+
+TEST(Drawing, drawContours_hierarchy_parent_loop)
+{
+    Mat img = Mat::zeros(20, 20, CV_8UC1);
+    const std::vector<std::vector<Point> > contours = makeFourSquares();
+
+    // a hierarchy filled with zeros: every contour is its own parent
+    const std::vector<Vec4i> zeros(4, Vec4i(0, 0, 0, 0));
+    EXPECT_THROW(drawContours(img, contours, 0, Scalar(255), 1, LINE_8, zeros, 1), cv::Exception);
+
+    // 1 and 2 are parents of each other
+    std::vector<Vec4i> hierarchy(4, Vec4i(-1, -1, -1, -1));
+    hierarchy[1] = Vec4i(-1, -1, -1, 2);
+    hierarchy[2] = Vec4i(-1, -1, -1, 1);
+    EXPECT_THROW(drawContours(img, contours, 1, Scalar(255), 1, LINE_8, hierarchy, 1), cv::Exception);
+}
+
+TEST(Drawing, drawContours_hierarchy_sibling_loop)
+{
+    Mat img = Mat::zeros(20, 20, CV_8UC1);
+    const std::vector<std::vector<Point> > contours = makeFourSquares();
+
+    // 1 and 2 are the next siblings of each other
+    std::vector<Vec4i> hierarchy(4, Vec4i(-1, -1, -1, -1));
+    hierarchy[0] = Vec4i(-1, -1, 1, -1);
+    hierarchy[1] = Vec4i(2, -1, -1, 0);
+    hierarchy[2] = Vec4i(1, -1, -1, 0);
+    EXPECT_THROW(drawContours(img, contours, -1, Scalar(255), 1, LINE_8, hierarchy, 2), cv::Exception);
+}
+
+TEST(Drawing, drawContours_hierarchy_child_index_zero)
+{
+    const std::vector<std::vector<Point>> contours = {
+        {{4,4}, {8,4}, {8,8}, {4,8}},       // child, index 0
+        {{1,1}, {11,1}, {11,11}, {1,11}}    // parent, index 1
+    };
+
+    const std::vector<Vec4i> hierarchy = {
+        {-1, -1, -1, 1},
+        {-1, -1,  0, -1}
+    };
+
+    Mat image = Mat::zeros(13, 13, CV_8UC1);
+
+    drawContours(image, contours, 1, Scalar(255), 1, LINE_8, hierarchy, 1);
+
+    EXPECT_EQ(255, image.at<uchar>(1, 6));
+    EXPECT_EQ(255, image.at<uchar>(4, 6));
 }
 
 }} // namespace

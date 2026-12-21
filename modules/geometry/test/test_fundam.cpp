@@ -434,12 +434,62 @@ TEST(Calib3d_FindFundamentalMat, correctMatches)
     EXPECT_LE(cv::norm(np2, p2, NORM_INF), 1e-9) << "np2 = " << np2;
 }
 
+typedef testing::TestWithParam<perf::MatDepth> Geometry_CorrectMatches;
+
+TEST_P(Geometry_CorrectMatches, correctMatchesFiniteEpipoles)
+{
+    // The right and left epipoles are (3, 4) and (7, 9), respectively.
+    const Matx33d F(0, -1, 4, 1, 0, -3, -9, 7, -1);
+    Point2d p1[] = {{3, 4}, {4, 6}, {3, 4}, {4, 6}};
+    Point2d p2[] = {{8, 11}, {7, 9}, {7, 9}, {9, 14}};
+
+    const int depth = GetParam();
+    Mat a, b, correctedA, correctedB;
+    Mat(1, 4, CV_64FC2, p1).convertTo(a, depth);
+    Mat(1, 4, CV_64FC2, p2).convertTo(b, depth);
+    correctMatches(F, a, b, correctedA, correctedB);
+    ASSERT_TRUE(cv::checkRange(correctedA));
+    ASSERT_TRUE(cv::checkRange(correctedB));
+
+    // Either point at its epipole gives zero geometric error.
+    EXPECT_EQ(0.0, cv::norm(a.colRange(0, 3), correctedA.colRange(0, 3), NORM_INF));
+    EXPECT_EQ(0.0, cv::norm(b.colRange(0, 3), correctedB.colRange(0, 3), NORM_INF));
+
+    // The last pair still needs correction.
+    correctedA.convertTo(correctedA, CV_64F);
+    correctedB.convertTo(correctedB, CV_64F);
+    const Point2d x = correctedA.at<Point2d>(3), y = correctedB.at<Point2d>(3);
+    EXPECT_NEAR(0.0, Vec3d(y.x, y.y, 1).dot(F * Vec3d(x.x, x.y, 1)), 1e-5);
+}
+
+INSTANTIATE_TEST_CASE_P(/**/, Geometry_CorrectMatches, testing::Values(CV_32F, CV_64F));
+
 TEST(Calib3d_FindFundamentalMat, Crash)
 {
     vector<Point2f> m1 = {{245, 128},{284, 226},{140, 60},{133, 127},{71, 218},{152, 138},{181, 106}};
     vector<Point2f> m2 = m1;
     vector<uchar> mask;
     findFundamentalMat(m1, m2, mask, FM_LMEDS, 1, 0.99);
+}
+
+TEST(Geometry_SampsonDistance, invalid_inputs)
+{
+    Mat pt1 = Mat(Vec2d(1.0, 2.0));
+    Mat pt2 = Mat(Vec2d(1.0, 2.0));
+    Mat F = Mat::eye(3, 3, CV_64F);
+    EXPECT_THROW(cv::sampsonDistance(pt1, pt2, F), cv::Exception);
+
+    Mat F_bad = Mat::eye(2, 2, CV_64F);
+    Mat pt3d = Mat(Vec3d(1.0, 2.0, 1.0));
+    EXPECT_THROW(cv::sampsonDistance(pt3d, pt3d, F_bad), cv::Exception);
+
+    // Multi-point 3xN and Nx3 matrices must be rejected
+    Mat pts_3x2 = Mat::ones(3, 2, CV_64F);
+    Mat pts_2x3 = Mat::ones(2, 3, CV_64F);
+    EXPECT_THROW(cv::sampsonDistance(pts_3x2, pt3d, F), cv::Exception);
+    EXPECT_THROW(cv::sampsonDistance(pt3d, pts_3x2, F), cv::Exception);
+    EXPECT_THROW(cv::sampsonDistance(pts_2x3, pt3d, F), cv::Exception);
+    EXPECT_THROW(cv::sampsonDistance(pt3d, pts_2x3, F), cv::Exception);
 }
 
 }} // namespace

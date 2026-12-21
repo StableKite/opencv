@@ -1060,6 +1060,15 @@ public:
         opencv_onnx::AttributeProto* attr = node->add_attribute();
         attr->set_name("axis");
         attr->set_i(axis);
+
+        // The matched subgraph reduces over the single `axes` entry of its ReduceSum/
+        // ReduceMax node, which is the per-axis normalization of that one axis.  That is
+        // not what a Softmax/LogSoftmax node before opset 13 means -- those coerce the
+        // input to 2D and reduce the whole flattened tail -- so the fused node has to say
+        // which of the two it stands for.
+        attr = node->add_attribute();
+        attr->set_name("coerced_2d");
+        attr->set_i(0);
     }
 
 protected:
@@ -1884,6 +1893,27 @@ static std::string getExternalDataValue(const opencv_onnx::TensorProto& tensor_p
     return std::string();
 }
 
+// Resolves an external tensor's file path, byte offset and declared length. `length` is
+// size_t(-1) when unspecified, i.e. the payload runs to the end of the file; 0 is a real length.
+static bool resolveExternalData(const opencv_onnx::TensorProto& tensor_proto,
+                                const std::string& base_path,
+                                std::string& full_path, size_t& offset, size_t& length)
+{
+    std::string location_path = getExternalDataValue(tensor_proto, "location");
+    if (location_path.empty())
+        return false;
+    full_path = base_path.empty() ? location_path : utils::fs::join(base_path, location_path);
+    offset = 0;
+    std::string offset_str = getExternalDataValue(tensor_proto, "offset");
+    if (!offset_str.empty())
+        offset = (size_t)std::stoull(offset_str);
+    length = (size_t)-1;
+    std::string length_str = getExternalDataValue(tensor_proto, "length");
+    if (!length_str.empty())
+        length = (size_t)std::stoull(length_str);
+    return true;
+}
+
 static char* getTensorRAWData(const opencv_onnx::TensorProto& tensor_proto,
                               std::vector<int64_t>& tensor_data, size_t& raw_data_size,
                               const std::string& base_path = "")
@@ -1892,24 +1922,17 @@ static char* getTensorRAWData(const opencv_onnx::TensorProto& tensor_proto,
     if (tensor_proto.has_data_location() && tensor_proto.data_location() == opencv_onnx::TensorProto::EXTERNAL) {
     #if OPENCV_HAVE_FILESYSTEM_SUPPORT
         CV_Assert(tensor_proto.has_data_location() && tensor_proto.data_location() == opencv_onnx::TensorProto::EXTERNAL);
-        std::string location_path = getExternalDataValue(tensor_proto, "location");
-        CV_CheckTrue(!location_path.empty(), "External tensor data location is not specified");
-
-        std::string full_path = base_path.empty() ? location_path : utils::fs::join(base_path, location_path);
+        std::string full_path;
+        size_t offset = 0, declared_length = 0;
+        CV_CheckTrue(resolveExternalData(tensor_proto, base_path, full_path,
+                                         offset, declared_length),
+                     "External tensor data location is not specified");
 
         std::ifstream file(full_path, std::ios::binary | std::ios::ate);
         CV_CheckTrue(file.is_open(), "Failed to open external tensor data file");
 
         size_t file_size = (size_t)file.tellg();
-        size_t offset = 0;
-        std::string offset_str = getExternalDataValue(tensor_proto, "offset");
-        if (!offset_str.empty())
-            offset = (size_t)std::stoull(offset_str);
-
-        size_t length = file_size - offset;
-        std::string length_str = getExternalDataValue(tensor_proto, "length");
-        if (!length_str.empty())
-            length = (size_t)std::stoull(length_str);
+        size_t length = declared_length == (size_t)-1 ? file_size - offset : declared_length;
 
         CV_Check(offset, offset <= file_size, "External data offset exceeds file size");
         CV_Check(length, length <= file_size - offset, "External data length exceeds available bytes");
@@ -1941,6 +1964,91 @@ static char* getTensorRAWData(const opencv_onnx::TensorProto& tensor_proto,
     }
 }
 
+// True when the payload already holds the bytes of its dataType2cv() type, so a Mat header
+// over it carries what the copy below would. The rest are unpacked, shifted, or widened.
+static bool payloadMatchesCvType(int dt, bool uint8ToInt8)
+{
+    if (onnx_dtype::isExotic(dt) ||
+        dt == opencv_onnx::TensorProto_DataType_FLOAT16 ||
+        dt == opencv_onnx::TensorProto_DataType_BFLOAT16 ||
+        dt == opencv_onnx::TensorProto_DataType_COMPLEX64 ||
+        dt == opencv_onnx::TensorProto_DataType_COMPLEX128 ||
+        (dt == opencv_onnx::TensorProto_DataType_UINT8 && uint8ToInt8))
+        return false;
+    return dataType2cv(dt) >= 0;
+}
+
+// Builds a Mat over the mapped file, or returns false to leave the caller on the copy path.
+static bool mapExternalTensor(const opencv_onnx::TensorProto& tensor_proto, bool uint8ToInt8,
+                              const std::string& base_path, ExternalDataCache& cache, Mat& blob)
+{
+    if (!cache.mappingEnabled)
+        return false;
+    if (!payloadMatchesCvType(tensor_proto.data_type(), uint8ToInt8))
+        return false;
+    int type = dataType2cv(tensor_proto.data_type());
+    if (type < 0 || tensor_proto.dims_size() == 0)
+        return false;
+
+    std::string full_path;
+    size_t offset = 0, length = 0;
+    if (!resolveExternalData(tensor_proto, base_path, full_path, offset, length))
+        return false;
+
+    const size_t size_max = std::numeric_limits<size_t>::max();
+    std::vector<int> sizes;
+    size_t total_elems = 1;
+    for (int i = 0; i < tensor_proto.dims_size(); i++)
+    {
+        int64_t d = tensor_proto.dims(i);
+        if (d <= 0)
+            return false;
+        sizes.push_back((int)d);
+        total_elems = total_elems > size_max / (size_t)d ? size_max : total_elems * (size_t)d;
+    }
+
+    // The copy path validates the payload before reading it; a header has no such moment, so a
+    // shape this mapping cannot cover goes back to that path and raises there.
+    size_t esz = CV_ELEM_SIZE(type);
+    if (offset % esz != 0 || total_elems > size_max / esz)
+        return false;
+    size_t payload = total_elems * esz;
+    if (length != (size_t)-1 && length < payload)
+        return false;
+
+    Ptr<MappedSource> src = cache.open(full_path);
+    if (src.empty())
+    {
+        // The copy path yields the same values, so an unavailable mapping is not a failure.
+        CV_LOG_ONCE_WARNING(NULL, "DNN/ONNX: cannot map external data of '" << full_path
+                            << "', reading it into memory instead");
+        return false;
+    }
+    // Only the payload is mapped; the declared length still needs the copy path's bounds check.
+    if (length != (size_t)-1 && (offset > src->fileSize() || length > src->fileSize() - offset))
+        return false;
+
+    Ptr<MappedFile> view = MappedFile::open(src, offset, payload);
+    if (view.empty())
+    {
+        CV_LOG_ONCE_WARNING(NULL, "DNN/ONNX: cannot map external data of '" << full_path
+                            << "', reading it into memory instead");
+        return false;
+    }
+
+    blob = MappedFile::wrap(view, (int)sizes.size(), sizes.data(), type);
+    return true;
+}
+
+Ptr<MappedSource> ExternalDataCache::open(const std::string& path)
+{
+    std::map<std::string, Ptr<MappedSource> >::iterator it = files.find(path);
+    if (it != files.end())
+        return it->second;
+    // A failed open is cached too, so a file is only ever attempted once.
+    return files[path] = MappedSource::open(path);
+}
+
 // ONNX dtype -> OpenCV type. Shared with the ONNX importer (declared in the header).
 int dataType2cv(int dt)
 {
@@ -1967,7 +2075,8 @@ int dataType2cv(int dt)
         onnx_dtype::isExoticFloat(dt) ? CV_16F : -1;
 }
 
-Mat getMatFromTensor(const opencv_onnx::TensorProto& tensor_proto, bool uint8ToInt8, const std::string base_path)
+Mat getMatFromTensor(const opencv_onnx::TensorProto& tensor_proto, bool uint8ToInt8,
+                     const std::string base_path, ExternalDataCache* cache)
 {
     if (tensor_proto.raw_data().empty() && tensor_proto.float_data().empty() &&
         tensor_proto.double_data().empty() && tensor_proto.int64_data().empty() &&
@@ -1989,6 +2098,17 @@ Mat getMatFromTensor(const opencv_onnx::TensorProto& tensor_proto, bool uint8ToI
             return Mat(shape, type);
         }
         return Mat();
+    }
+
+    if (cache && tensor_proto.has_data_location() &&
+        tensor_proto.data_location() == opencv_onnx::TensorProto::EXTERNAL &&
+        !tensor_proto.name().empty())
+    {
+        // A mapping is an optimization, never a requirement: anything the platform, the file
+        // or the range cannot supply falls through to the copy path below, with identical values.
+        Mat mapped;
+        if (mapExternalTensor(tensor_proto, uint8ToInt8, base_path, *cache, mapped))
+            return mapped;
     }
 
     // read binary data, should be just empty in case it is set in <DTYPE>_data field
@@ -2022,6 +2142,22 @@ Mat getMatFromTensor(const opencv_onnx::TensorProto& tensor_proto, bool uint8ToI
         CV_CheckGE(available_elems, total_elems,
                    "DNN/ONNX: tensor payload is smaller than its declared shape");
     };
+
+    // The sub-byte and FP8 dtypes below are stored either in raw_data or, one byte's
+    // worth per entry, in int32_data. Narrow int32_data to bytes so both spellings
+    // reach the decode loops as the same buffer.
+    std::vector<uchar> narrowed;
+    const uchar* payload = reinterpret_cast<const uchar*>(rawdata);
+    size_t payload_bytes = raw_data_size;
+    if (!tensor_proto.int32_data().empty() && onnx_dtype::isExotic(datatype))
+    {
+        const auto& i32 = tensor_proto.int32_data();
+        narrowed.resize(i32.size());
+        for (int i = 0; i < i32.size(); i++)
+            narrowed[i] = static_cast<uchar>(i32[i] & 0xFF);
+        payload = narrowed.data();
+        payload_bytes = narrowed.size();
+    }
 
     if (datatype == opencv_onnx::TensorProto_DataType_FLOAT) {
         if (!tensor_proto.float_data().empty()) {
@@ -2195,8 +2331,20 @@ Mat getMatFromTensor(const opencv_onnx::TensorProto& tensor_proto, bool uint8ToI
     }
     else if (datatype == opencv_onnx::TensorProto_DataType_BOOL)
     {
-        checkPayloadSize(raw_data_size);
-        Mat(sizes, CV_Bool, rawdata).copyTo(blob);
+        // Per ONNX protobuf specification (TensorProto.int32_data in onnx/onnx.proto3),
+        // each boolean element is represented as an individual int32 value (0 for false, !=0 for true),
+        // not as a packed bitmask. Convert from 32-bit integers to native CV_Bool preserving truth values.
+        // Specification: https://github.com/onnx/onnx/blob/main/onnx/onnx.proto3
+        if (!tensor_proto.int32_data().empty())
+        {
+            checkPayloadSize(tensor_proto.int32_data().size());
+            Mat(sizes, CV_32SC1, (void*)tensor_proto.int32_data().data()).convertTo(blob, CV_Bool);
+        }
+        else
+        {
+            checkPayloadSize(raw_data_size);
+            Mat(sizes, CV_Bool, rawdata).copyTo(blob);
+        }
     }
     else if (datatype == opencv_onnx::TensorProto_DataType_INT16)
     {
@@ -2211,75 +2359,59 @@ Mat getMatFromTensor(const opencv_onnx::TensorProto& tensor_proto, bool uint8ToI
             Mat(sizes, CV_16SC1, rawdata).copyTo(blob);
         }
     }
-    else if (datatype == opencv_onnx::TensorProto_DataType_UINT16)
-    {
-        if (!tensor_proto.int32_data().empty())
-            Mat(sizes, CV_32SC1, (void*)tensor_proto.int32_data().data()).convertTo(blob, CV_16UC1);
-        else
-            Mat(sizes, CV_16UC1, rawdata).copyTo(blob);
-    }
-    else if (datatype == opencv_onnx::TensorProto_DataType_UINT32)
-    {
-        if (!tensor_proto.int32_data().empty())
-            Mat(sizes, CV_32SC1, (void*)tensor_proto.int32_data().data()).convertTo(blob, CV_32UC1);
-        else
-            Mat(sizes, CV_32UC1, rawdata).copyTo(blob);
-    }
-    else if (datatype == opencv_onnx::TensorProto_DataType_UINT64)
-    {
-        if (!tensor_proto.int64_data().empty())
-            Mat(sizes, CV_64SC1, (void*)tensor_proto.int64_data().data()).convertTo(blob, CV_64UC1);
-        else
-            Mat(sizes, CV_64UC1, rawdata).copyTo(blob);
-    }
     else if (datatype == opencv_onnx::TensorProto_DataType_FLOAT8E4M3FN ||
              datatype == opencv_onnx::TensorProto_DataType_FLOAT8E4M3FNUZ)
     {
         // E4M3FN/E4M3FNUZ have a native depth: keep the raw FP8 bytes.
-        checkPayloadSize(raw_data_size);
+        checkPayloadSize(payload_bytes);
         blob.create((int)sizes.size(), sizes.data(),
                     CV_MAKETYPE(onnx_dtype::fp8NativeDepth(datatype), 1));
-        memcpy(blob.data, rawdata, (size_t)blob.total() * blob.elemSize());
+        memcpy(blob.data, payload, (size_t)blob.total() * blob.elemSize());
     }
     else if (datatype == opencv_onnx::TensorProto_DataType_FLOAT8E5M2 ||
              datatype == opencv_onnx::TensorProto_DataType_FLOAT8E5M2FNUZ)
     {
         // E5M2/E5M2FNUZ have no native depth: decode losslessly into CV_16F.
         const onnx_dtype::Fp8Fmt fmt = onnx_dtype::fp8FmtFor(datatype);
+        checkPayloadSize(payload_bytes);
         blob.create((int)sizes.size(), sizes.data(), CV_16FC1);
-        const uchar* src = (const uchar*)rawdata;
+        const uchar* src = payload;
         hfloat* dst = blob.ptr<hfloat>();
         for (size_t i = 0, total = blob.total(); i < total; i++)
             dst[i] = hfloat(onnx_dtype::fp8ToF32(src[i], fmt));
     }
     else if (datatype == onnx_dtype::ONNX_FLOAT8E8M0)
     {
+        checkPayloadSize(payload_bytes);
         blob.create((int)sizes.size(), sizes.data(), CV_32FC1);
-        const uchar* src = (const uchar*)rawdata;
+        const uchar* src = payload;
         float* dst = blob.ptr<float>();
         for (size_t i = 0, total = blob.total(); i < total; i++)
             dst[i] = onnx_dtype::e8m0ToF32(src[i]);
     }
     else if (datatype == opencv_onnx::TensorProto_DataType_FLOAT4E2M1)
     {
+        checkPayloadSize(payload_bytes * 2);  // two 4-bit elements per byte
         blob.create((int)sizes.size(), sizes.data(), CV_16FC1);
-        const uchar* src = (const uchar*)rawdata;
+        const uchar* src = payload;
         hfloat* dst = blob.ptr<hfloat>();
         for (size_t i = 0, total = blob.total(); i < total; i++)
             dst[i] = hfloat(onnx_dtype::fp4ToF32(onnx_dtype::unpackNibble(src, i)));
     }
     else if (datatype == opencv_onnx::TensorProto_DataType_INT4)
     {
+        checkPayloadSize(payload_bytes * 2);  // two 4-bit elements per byte
         blob.create((int)sizes.size(), sizes.data(), CV_8SC1);
-        const uchar* src = (const uchar*)rawdata;
+        const uchar* src = payload;
         schar* dst = blob.ptr<schar>();
         for (size_t i = 0, total = blob.total(); i < total; i++)
             dst[i] = onnx_dtype::int4SignExtend(onnx_dtype::unpackNibble(src, i));
     }
     else if (datatype == opencv_onnx::TensorProto_DataType_UINT4)
     {
+        checkPayloadSize(payload_bytes * 2);  // two 4-bit elements per byte
         blob.create((int)sizes.size(), sizes.data(), CV_8UC1);
-        const uchar* src = (const uchar*)rawdata;
+        const uchar* src = payload;
         uchar* dst = blob.ptr<uchar>();
         for (size_t i = 0, total = blob.total(); i < total; i++)
             dst[i] = onnx_dtype::unpackNibble(src, i);

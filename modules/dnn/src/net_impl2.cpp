@@ -8,10 +8,6 @@
 
 #include <limits>
 
-#ifdef HAVE_CUDA
-#include <opencv2/core/cuda_stream_accessor.hpp>
-#endif
-
 #ifdef HAVE_ONNXRUNTIME
 #include <onnxruntime_cxx_api.h>
 #endif
@@ -266,7 +262,6 @@ std::string modelFormatToString(ModelFormat modelFormat)
 {
     return
         modelFormat == DNN_MODEL_ONNX ? "ONNX" :
-        modelFormat == DNN_MODEL_TF ? "TF" :
         modelFormat == DNN_MODEL_TFLITE ? "TFLite" : "Unknown/Generic";
 }
 
@@ -415,6 +410,7 @@ public:
         prog_ = newprog;
         exec_.clear();
         execBackend_.clear();
+        hostShapeOp_.clear();
         inH2D_.clear();
         outD2H_.clear();
     }
@@ -426,6 +422,7 @@ public:
     std::vector<Ptr<LayerInfo> > prog_;
     std::vector<Ptr<Layer> > exec_;
     std::vector<int> execBackend_;
+    std::vector<uchar> hostShapeOp_;  // op computes shape values on the host inside a CUDA graph
     std::vector<std::vector<uchar> > inH2D_;
     std::vector<std::vector<uchar> > outD2H_;
 };
@@ -497,6 +494,13 @@ Arg Net::Impl::newConstArg(const std::string& name, const Mat& m)
     adata.type = m.type();
     adata.shape = m.shape();
     return arg;
+}
+
+void Net::Impl::aliasArg(const std::string& name, Arg arg)
+{
+    CV_Assert(!name.empty() && arg.idx > 0);
+    CV_Assert(argnames.find(name) == argnames.end());
+    argnames.insert(std::make_pair(name, (int64_t)arg.idx));
 }
 
 Arg Net::Impl::newArg(const std::string& name, ArgKind kind, bool allowEmptyName)
@@ -577,6 +581,13 @@ void Net::Impl::widenHalfConstants()
 
 void Net::Impl::prepareForInference()
 {
+#ifdef OPENCV_DNN_OPENVINO_ENGINE
+    if (ov_engine)
+    {
+        prepared = true;  // OpenVINO optimizes the model itself
+        return;
+    }
+#endif
 #ifdef HAVE_ONNXRUNTIME
     if (this->ort_session)
     {
@@ -589,15 +600,8 @@ void Net::Impl::prepareForInference()
         widenHalfConstants();
         fuseQDQ();
         constFold();
-        fuseBN();
         constArgs();
-        fuseAttention();
-        fuseMatMulConstBToGemm();
-        fuseSharedInputGemm();
-        fuseReshapeTranspose();
-        fuseTransposeMatMul();
-        fuseScaleSoftmax();
-        fuseBasic();
+        fuseChains();
         totalLayers = updateGraphOfs(mainGraph, 0, true);
         prepared = true;
     }
@@ -610,6 +614,7 @@ void Net::Impl::finalizeGraph(const Ptr<Graph>& graph, bool useCUDA)
     size_t i, nops = prog.size();
     g->exec_.assign(nops, Ptr<Layer>());
     g->execBackend_.assign(nops, DNN_BACKEND_OPENCV);
+    g->hostShapeOp_.assign(nops, 0);
 
 #ifdef HAVE_CUDA
     // Whole-graph CUDA gate: run on CUDA only if *every* op has a CUDA executor; if any op is
@@ -618,23 +623,102 @@ void Net::Impl::finalizeGraph(const Ptr<Graph>& graph, bool useCUDA)
     std::vector<Ptr<Layer> > cudaExecs;
     bool graphOnCuda = false;
     if (useCUDA && cudaInfo) {
-        graphOnCuda = true;
-        cudaExecs.assign(nops, Ptr<Layer>());
+        // a dynamic op stays on CUDA only if getMemoryShapes() reads its value inputs through
+        // argTensor(), i.e. the host copies forwardGraph() downloads before the op runs
+        static const std::set<std::string> hostSizedDynamicOps = {
+            "Reshape2", "Expand2", "Squeeze", "Unsqueeze", "Slice2", "ConstantOfShape", "Tile2"
+        };
+        // Shape and the small ops on its values run on the host, so the dynamic ops they size never wait for the device
+        static const std::set<std::string> hostShapeOpTypes = {
+            "Shape", "Gather2", "Concat2", "Unsqueeze", "Squeeze", "Slice2", "Cast2", "NaryEltwise", "Not", "Reshape2"
+        };
+        std::vector<uchar> hostArg(args.size(), 0);
+        std::vector<int> producer(args.size(), -1);
         for (i = 0; i < nops; i++) {
             const Ptr<LayerInfo>& op = prog[i];
             if (!op)
                 continue;
+            for (const Arg& out : op->outputs)
+                if (!out.empty())
+                    producer[out.idx] = (int)i;
+            if (!hostShapeOpTypes.count(op->type))
+                continue;
+            bool anyHost = false, allHost = true;
+            for (const Arg& inp : op->inputs) {
+                if (inp.empty() || isConstArg(inp))
+                    continue;
+                anyHost |= hostArg[inp.idx] != 0;
+                allHost &= hostArg[inp.idx] != 0;
+            }
+            if (op->type != "Shape" && !(anyHost && allHost))
+                continue;
+            g->hostShapeOp_[i] = 1;
+            for (const Arg& out : op->outputs)
+                if (!out.empty())
+                    hostArg[out.idx] = 1;
+        }
+        auto unmarkHostOp = [&](size_t k) {
+            g->hostShapeOp_[k] = 0;
+            for (const Arg& out : prog[k]->outputs)
+                if (!out.empty())
+                    hostArg[out.idx] = 0;
+        };
+        // a host value read as device data would need an upload every forward, so that chain stays on CUDA
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (i = nops; i-- > 0;) {
+                const Ptr<LayerInfo>& op = prog[i];
+                if (!op)
+                    continue;
+                const size_t ninp = op->inputs.size();
+                if (g->hostShapeOp_[i]) {
+                    // a host op fed by an unmarked producer would have to download from the device
+                    for (const Arg& inp : op->inputs) {
+                        if (op->type != "Shape" && !inp.empty() && !isConstArg(inp) && !hostArg[inp.idx]) {
+                            unmarkHostOp(i);
+                            changed = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                const bool sizedOnHost = op->dynamicOutputShapes() && hostSizedDynamicOps.count(op->type);
+                for (size_t j = 0; j < ninp; j++) {
+                    Arg inp = op->inputs[j];
+                    if (inp.empty() || !hostArg[inp.idx] || (sizedOnHost && (j > 0 || ninp == 1)))
+                        continue;
+                    unmarkHostOp((size_t)producer[inp.idx]);
+                    changed = true;
+                }
+            }
+        }
+
+        graphOnCuda = true;
+        cudaExecs.assign(nops, Ptr<Layer>());
+        for (i = 0; i < nops; i++) {
+            const Ptr<LayerInfo>& op = prog[i];
+            if (!op || g->hostShapeOp_[i])
+                continue;  // a host shape op takes its CPU exec below
             if (op->subgraphs()) { graphOnCuda = false; break; }  // control-flow bodies stay on CPU
+            if (op->dynamicOutputShapes() && !hostSizedDynamicOps.count(op->type)) { graphOnCuda = false; break; }
             Ptr<Layer> e = LayerFactory::createExec(op->type, DNN_BACKEND_CUDA, op, &cudaInfo->context);
             if (!e) { graphOnCuda = false; break; }
             cudaExecs[i] = e;
         }
         if (!graphOnCuda) {
             cudaExecs.clear();
-            CV_LOG_INFO(NULL, cv::format("DNN/NewEngine: graph '%s' has layer(s) without CUDA support; "
-                                         "running the whole graph on CPU", graph->name().c_str()));
+            g->hostShapeOp_.assign(nops, 0);
+            const Ptr<LayerInfo>& blocker = prog[i];
+            const char* reason = blocker->subgraphs() ? "has subgraphs"
+                               : blocker->dynamicOutputShapes() ? "has dynamic output shapes"
+                               : "has no CUDA exec";
+            CV_LOG_INFO(NULL, cv::format("DNN/NewEngine: graph '%s': op '%s' (%s) %s; "
+                                         "running the whole graph on CPU", graph->name().c_str(),
+                                         blocker->name.c_str(), blocker->type.c_str(), reason));
         }
     }
+    if (graph == mainGraph)
+        cudaPoolTemps = graphOnCuda;
 #endif
 
     for (i = 0; i < nops; i++) {
@@ -665,6 +749,8 @@ void Net::Impl::finalizeGraph(const Ptr<Graph>& graph, bool useCUDA)
             backend = DNN_BACKEND_OPENCV;
         }
         CV_Assert(exec);
+        if (useCUDA && backend == DNN_BACKEND_OPENCV)
+            exec->preferableTarget = DNN_TARGET_CPU;
         // Re-finalize can hand back the same object, so reset state for the new backend.
         exec->packedWeightEpoch = 0;
         exec->finalizedOnce = false;
@@ -715,6 +801,10 @@ void Net::Impl::restoreFusedSnapshot()
 
 void Net::Impl::finalize()
 {
+#ifdef OPENCV_DNN_OPENVINO_ENGINE
+    if (ov_engine)
+        return;  // the main graph is a placeholder, see finalizeOpenVINO()
+#endif
 #ifdef HAVE_ONNXRUNTIME
     if (ort_session)
         return;  // ONNX Runtime manages its own execution session
@@ -740,15 +830,17 @@ void Net::Impl::finalize()
     cudaArgBuffers.clear();
     cudaArgHostDirty.clear();
     cudaArgDeviceDirty.clear();
+    cudaTempBuffers.clear();
+    cudaPoolTemps = false;
+    cudaGraphReset();  // the recorded graph wrote into the buffers released here
     if (preferableBackend == DNN_BACKEND_CUDA && haveCUDA()) {
         useCUDA = true;
         if (!cudaInfo) {
             cuda4dnn::csl::CSLContext context;
             context.stream = cuda4dnn::csl::Stream(true);
-            context.cublas_handle = cuda4dnn::csl::cublas::Handle(context.stream);
-            context.cudnn_handle = cuda4dnn::csl::cudnn::Handle(context.stream);
-            auto d2h_stream = cuda4dnn::csl::Stream(true);
-            cudaInfo = std::unique_ptr<CudaInfo_t>(new CudaInfo_t(std::move(context), std::move(d2h_stream)));
+            context.cublas_handle = cuda4dnn::csl::cublas::Handle(context.stream, useTF32);
+            context.cudnn_handle = cuda4dnn::csl::cudnn::Handle(context.stream, useTF32);
+            cudaInfo = std::make_unique<CudaInfo_t>(std::move(context));
         }
     }
 #endif
@@ -759,6 +851,9 @@ void Net::Impl::finalize()
     for (const Ptr<Graph>& g : allgraphs)
         finalizeGraph(g, useCUDA);
     useBlockLayout();
+    // TransformLayout nodes only exist from here on; fuse residual Adds into
+    // them, and leave every layer already fused before the snapshot alone.
+    fuseTransformLayoutChains();
     assignBuffers();
     totalLayers = updateGraphOfs(mainGraph, 0, true);
 
@@ -832,6 +927,13 @@ void Net::Impl::allocateLayerOutputs(
 
 void Net::Impl::forwardMainGraph(InputArrayOfArrays inputs, OutputArrayOfArrays outputs)
 {
+#ifdef OPENCV_DNN_OPENVINO_ENGINE
+    if (ov_engine)
+    {
+        forwardOpenVINO(outputs, std::vector<std::string>());
+        return;
+    }
+#endif
 #ifdef HAVE_ONNXRUNTIME
     if (useOrtEngine && mainGraph && modelFormat == DNN_MODEL_ONNX && !modelFileName.empty())
         finalizeOrt();
@@ -882,11 +984,29 @@ void Net::Impl::forwardMainGraph(InputArrayOfArrays inputs, OutputArrayOfArrays 
     dimvalues.assign(nsymdims, -1);
     layersTimings.assign(totalLayers + 1, 0.);
 
+    // Before the run: forward-to-layer reads this run's temporaries afterwards.
+    if (replanBuffersBySize()) {
+#ifdef HAVE_CUDA
+        cudaTempBuffers.clear();
+        cudaGraphReset();
+#endif
+    }
+
     forwardGraph(mainGraph, inputs, outputs, true);
 
     // Feed present.* outputs back as past_key_values.* inputs for the next step (causal-lm-with-past).
     if (useKVCache && kvCacheManager.hasRoutes)
         kvCacheManager.applyRoutes();
+}
+
+// 'src' is a private buffer, so hand it over instead of copying it, unless the caller
+// supplied a buffer of the same size and type to be filled in place.
+static void handOverOrCopy(const Mat& src, Mat& dst)
+{
+    if (!dst.empty() && dst.size == src.size && dst.type() == src.type())
+        src.copyTo(dst);
+    else
+        dst = src;
 }
 
 // Assign a single result to an output array, including a (pre-allocated) vector
@@ -897,7 +1017,7 @@ static void assignSingleOutput(OutputArrayOfArrays outputBlobs, const Mat& resul
     if (k == _InputArray::STD_VECTOR_MAT) {
         std::vector<Mat>& v = outputBlobs.getMatVecRef();
         v.resize(1);
-        result.copyTo(v[0]);
+        handOverOrCopy(result, v[0]);
     } else if (k == _InputArray::STD_VECTOR_UMAT) {
         std::vector<UMat>& v = outputBlobs.getUMatVecRef();
         v.resize(1);
@@ -909,6 +1029,13 @@ static void assignSingleOutput(OutputArrayOfArrays outputBlobs, const Mat& resul
 
 void Net::Impl::forwardWithSingleOutput(const std::string& outname, OutputArrayOfArrays outputBlobs)
 {
+#ifdef OPENCV_DNN_OPENVINO_ENGINE
+    if (ov_engine)
+    {
+        forwardOpenVINO(outputBlobs, std::vector<std::string>(1, outname));
+        return;
+    }
+#endif
 #ifdef HAVE_ONNXRUNTIME
     if (useOrtEngine && mainGraph && modelFormat == DNN_MODEL_ONNX && !modelFileName.empty())
         finalizeOrt();
@@ -955,10 +1082,18 @@ void Net::Impl::forwardWithSingleOutput(const std::string& outname, OutputArrayO
 
             Arg targetArg((int)it->second);
 
+            const std::vector<Arg>& gr_outputs = mainGraph->outputs();
+            bool isGraphOutput = false;
+            for (const Arg& o : gr_outputs)
+                if (o.idx == targetArg.idx) { isGraphOutput = true; break; }
+            std::vector<Arg> neededPins;
+            if (!isGraphOutput && targetArg.idx > 0 && args.at(targetArg.idx).kind == DNN_ARG_TEMP)
+                neededPins.push_back(targetArg);
+            pinInteriorArgs(neededPins);
+
             std::vector<Mat> inps, outs;
             forwardMainGraph(inps, outs);
 
-            const std::vector<Arg>& gr_outputs = mainGraph->outputs();
             for (size_t i = 0; i < gr_outputs.size(); i++) {
                 if (gr_outputs[i].idx == targetArg.idx) {
                     assignSingleOutput(outputBlobs, outs[i]);
@@ -966,6 +1101,9 @@ void Net::Impl::forwardWithSingleOutput(const std::string& outname, OutputArrayO
                 }
             }
 
+#ifdef HAVE_CUDA
+            cudaDownloadArg(targetArg, argTensor(targetArg));
+#endif
             const ArgData& adata = args.at(targetArg.idx);
             Mat result;
             if (adata.kind == DNN_ARG_TEMP) {
@@ -994,6 +1132,13 @@ void Net::Impl::forwardWithSingleOutput(const std::string& outname, OutputArrayO
 
 void Net::Impl::forwardWithMultipleOutputs(OutputArrayOfArrays outblobs, const std::vector<std::string>& outnames)
 {
+#ifdef OPENCV_DNN_OPENVINO_ENGINE
+    if (ov_engine)
+    {
+        forwardOpenVINO(outblobs, outnames);
+        return;
+    }
+#endif
 #ifdef HAVE_ONNXRUNTIME
     if (useOrtEngine && mainGraph && modelFormat == DNN_MODEL_ONNX && !modelFileName.empty())
         finalizeOrt();
@@ -1049,7 +1194,7 @@ void Net::Impl::forwardWithMultipleOutputs(OutputArrayOfArrays outblobs, const s
         for (size_t i = 0; i < outs.size(); ++i) {
             Mat src = outs[i];
             if (outMats) {
-                src.copyTo(outMats->at(i));
+                handOverOrCopy(src, outMats->at(i));
             } else if (outUMats) {
                 src.copyTo(outUMats->at(i));
             } else {
@@ -1102,15 +1247,125 @@ void Net::Impl::forwardWithMultipleOutputs(OutputArrayOfArrays outblobs, const s
     } else {
         CV_Error(Error::StsBadArg, "outputs must be Mat, UMat, a vector of Mat's or a vector of UMat's");
     }
+    // forwardGraph() already made private copies of the graph outputs; an output
+    // requested twice still gets a separate copy.
+    std::vector<char> handedOver(noutputs, 0);
     for (i = 0; i < nout; i++) {
         int j = outidxs[i];
         Mat src = outs[j];
         if (outMats) {
-            src.copyTo(outMats->at(i));
+            if (handedOver[j])
+                src.copyTo(outMats->at(i));
+            else
+                handOverOrCopy(src, outMats->at(i));
+            handedOver[j] = 1;
         } else if (outUMats) {
             src.copyTo(outUMats->at(i));
         } else {
             src.copyTo(outblobs);
+        }
+    }
+}
+
+void Net::Impl::pinInteriorArgs(const std::vector<Arg>& neededPins)
+{
+    // Re-plan buffers only when the set of pinned interior tensors actually changes.
+    std::vector<int> want, have;
+    for (const Arg& a : neededPins) want.push_back(a.idx);
+    for (const Arg& a : pinnedArgs) have.push_back(a.idx);
+    std::sort(want.begin(), want.end());
+    std::sort(have.begin(), have.end());
+    if (want != have) {
+        pinnedArgs = neededPins;
+        assignBuffers();
+#ifdef HAVE_CUDA
+        cudaGraphReset();  // buffers were re-planned under the recorded graph
+#endif
+    }
+}
+
+void Net::Impl::forwardWithMultipleOutputsPerLayer(std::vector<std::vector<Mat> >& outputBlobs,
+                                                   const std::vector<std::string>& outBlobNames)
+{
+    if (!mainGraph)
+        CV_Error(Error::StsNullPtr, "the model was not loaded");
+
+    const std::vector<Ptr<LayerInfo> >& prog = mainGraph->prog();
+    const std::vector<Arg>& gr_outputs = mainGraph->outputs();
+
+    // Resolve each requested name to all outputs of the op that produces it,
+    // so a multi-output op yields every one of its outputs.
+    size_t nnames = outBlobNames.size();
+    std::vector<std::vector<Arg> > groups(nnames);
+    std::vector<Arg> neededPins;
+    for (size_t i = 0; i < nnames; i++) {
+        const std::string& nm = outBlobNames[i];
+        auto it = argnames.find(nm);
+        if (it == argnames.end()) {
+            size_t excl = nm.rfind('!');
+            if (excl != std::string::npos)
+                it = argnames.find(nm.substr(excl + 1));
+        }
+        if (it == argnames.end())
+            CV_Error_(Error::StsObjectNotFound,
+                      ("DNN: tensor '%s' is not found in the graph", nm.c_str()));
+        int targetIdx = (int)it->second;
+
+        const std::vector<Arg>* producedBy = nullptr;
+        for (const Ptr<LayerInfo>& op : prog) {
+            for (const Arg& o : op->outputs) {
+                if (o.idx == targetIdx) { producedBy = &op->outputs; break; }
+            }
+            if (producedBy) break;
+        }
+        groups[i] = producedBy ? *producedBy : std::vector<Arg>(1, Arg(targetIdx));
+
+        for (const Arg& a : groups[i]) {
+            if (a.idx <= 0 || args.at(a.idx).kind != DNN_ARG_TEMP)
+                continue;
+            bool isOutput = false;
+            for (const Arg& o : gr_outputs)
+                if (o.idx == a.idx) { isOutput = true; break; }
+            if (!isOutput)
+                neededPins.push_back(a);
+        }
+    }
+
+    pinInteriorArgs(neededPins);
+
+    std::vector<Mat> inps, outs;
+    forwardMainGraph(inps, outs);
+
+    outputBlobs.resize(nnames);
+    for (size_t i = 0; i < nnames; i++) {
+        outputBlobs[i].resize(groups[i].size());
+        for (size_t j = 0; j < groups[i].size(); j++) {
+            int idx = groups[i][j].idx;
+            Mat result;
+            bool got = false;
+            for (size_t k = 0; k < gr_outputs.size(); k++) {
+                if (gr_outputs[k].idx == idx) { result = outs[k]; got = true; break; }
+            }
+            if (!got) {
+#ifdef HAVE_CUDA
+                cudaDownloadArg(Arg(idx), argTensor(Arg(idx)));
+#endif
+                const ArgData& adata = args.at(idx);
+                if (adata.kind == DNN_ARG_TEMP) {
+                    int bufidx = bufidxs.at(idx);
+                    CV_Assert(bufidx >= 0 && bufidx < (int)buffers.size());
+                    result = buffers[bufidx];
+                } else {
+                    result = __tensors__.at(idx);
+                }
+            }
+            if (result.shape().layout == DATA_LAYOUT_BLOCK) {
+                Mat converted;
+                transformLayout(result, converted, originalLayout, originalLayout, defaultC0);
+                outputBlobs[i][j] = converted;
+            } else {
+                outputBlobs[i][j] = result.clone();
+            }
         }
     }
 }
@@ -1145,6 +1400,9 @@ void Net::Impl::traceArg(std::ostream& strm_, const char* prefix, size_t i, Arg 
     const int PPRINT_CONTEXT = 3;
     const int PPRINT_CONST_THRESHOLD = 16;
     const int PPRINT_ALL_THRESHOLD = 100;
+#ifdef HAVE_CUDA
+    cudaDownloadArg(arg, argTensor(arg));
+#endif
     const Mat& m = argTensor(arg);
     const ArgData& adata = args.at(arg.idx);
     bool constArg = adata.kind == DNN_ARG_CONST;
@@ -1177,6 +1435,13 @@ void Net::Impl::traceArg(std::ostream& strm_, const char* prefix, size_t i, Arg 
 
 void Net::Impl::setMainGraphInput(InputArray m, const std::string& inpname)
 {
+#ifdef OPENCV_DNN_OPENVINO_ENGINE
+    if (ov_engine)
+    {
+        setOpenVINOInput(m.getMat(), inpname);
+        return;
+    }
+#endif
 #ifdef HAVE_ONNXRUNTIME
     if (useOrtEngine && ortNeedsReinit && mainGraph && modelFormat == DNN_MODEL_ONNX && !modelFileName.empty())
     {
@@ -1273,6 +1538,13 @@ void Net::Impl::setGraphInput(Ptr<Graph>& graph, size_t idx, const Mat& m)
     }
     Arg inp = gr_inputs[idx];
     const ArgData& adata = args.at(inp.idx);
+    if (graph == mainGraph && idx < pinnedInputShapes.size() &&
+        !pinnedInputShapes[idx].empty() && mshape != pinnedInputShapes[idx])
+    {
+        CV_Error_(Error::StsBadArg, ("input '%s' has shape %s, but setInputShape() pinned it to %s",
+                                     adata.name.c_str(), mshape.str().c_str(),
+                                     pinnedInputShapes[idx].str().c_str()));
+    }
     /*
      [TODO] add more detailed shape check
      if (adata.shape.dims != mshape.dims) {
@@ -1332,14 +1604,6 @@ void Net::Impl::setGraphInput(Ptr<Graph>& graph, size_t idx, const Mat& m)
 }
 
 #ifdef HAVE_CUDA
-// cv::cuda::Stream view over the (non-owning) cuda4dnn inference stream, so GpuMatND transfers
-// are ordered against the op compute that runs on the same cudaStream_t.
-static inline cuda::Stream wrapCudaStream(cuda4dnn::csl::Stream& s)
-{
-    return cuda::StreamAccessor::wrapStream(s.get());
-}
-
-// GpuMatND upload/download require at least one dimension (rank-0 shapes trip GpuMatND::setFields).
 // View a rank-0 scalar as a 1-element 1D header over the same data; higher-rank Mats pass through.
 static inline Mat asAtLeast1D(const Mat& m)
 {
@@ -1359,21 +1623,37 @@ int Net::Impl::cudaDeviceType(const Mat& hostMat) const
     return hostMat.type();
 }
 
-cuda::GpuMatND& Net::Impl::getCudaArgBuffer(Arg arg, const Mat& hostMat)
+UMat& Net::Impl::cudaDeviceBuffer(Arg arg)
 {
-    int idx = arg.idx;
+    if (cudaPoolTemps && argKind(arg) == DNN_ARG_TEMP) {
+        int bufidx = bufidxs.at(arg.idx);
+        CV_Assert(bufidx >= 0);
+        if (cudaTempBuffers.size() != buffers.size())
+            cudaTempBuffers.resize(buffers.size());
+        return cudaTempBuffers[bufidx];
+    }
+    return cudaArgBuffers[arg.idx];
+}
+
+UMat& Net::Impl::getCudaArgBuffer(Arg arg, const Mat& hostMat)
+{
     if ((int)cudaArgBuffers.size() != (int)args.size()) {
-        cudaArgBuffers.assign(args.size(), cuda::GpuMatND());
+        cudaArgBuffers.assign(args.size(), UMat());
         cudaArgHostDirty.assign(args.size(), 1);
         cudaArgDeviceDirty.assign(args.size(), 0);
+        cudaTempBuffers.clear();
     }
-    // GpuMatND (and cuda4dnn tensors) require at least one dimension; represent a rank-0 scalar
+    // cuda4dnn tensors require at least one dimension; represent a rank-0 scalar
     // tensor as a 1-element 1D tensor so element-wise ops still see the single value.
     MatShape shape = hostMat.shape();
     if (shape.dims == 0)
         shape = MatShape({1});
-    cudaArgBuffers[idx].fit(shape, cudaDeviceType(hostMat));
-    return cudaArgBuffers[idx];
+    UMat& g = cudaDeviceBuffer(arg);
+    g.allocator = cuda::getCudaAllocator();
+    g.fit(shape, cudaDeviceType(hostMat));
+    if (g.u && g.u->currAllocator != g.allocator)
+        CV_Error(Error::GpuApiCallError, "DNN/CUDA: cannot allocate a device tensor");
+    return g;
 }
 
 void Net::Impl::cudaSetHostDirty(Arg arg)
@@ -1389,16 +1669,19 @@ void Net::Impl::cudaUploadArg(Arg arg, const Mat& hostMat)
 {
     int idx = arg.idx;
     Mat src = asAtLeast1D(hostMat);
-    cuda::GpuMatND& g = getCudaArgBuffer(arg, src);
+    UMat& g = getCudaArgBuffer(arg, src);
     if (cudaArgHostDirty[idx]) {
-        cuda::Stream s = wrapCudaStream(cudaInfo->context.stream);
-        if (g.type() == src.type()) {
-            g.upload(src, s);
-        } else {
-            // FP32 -> FP16 (device stores half): convert on host, then copy up.
-            Mat tmp;
-            src.convertTo(tmp, CV_MAT_DEPTH(g.type()));
-            g.upload(tmp, s);
+        Mat converted;
+        if (g.type() != src.type())
+            src.convertTo(converted, CV_MAT_DEPTH(g.type()));
+        const Mat& staged = converted.empty() ? src : converted;
+        CV_Assert(staged.isContinuous() && g.isContinuous());
+        CV_Assert(staged.total() == g.total() && staged.elemSize() == g.elemSize());
+        std::size_t nbytes = staged.total() * staged.elemSize();
+        if (nbytes > 0) {
+            uchar* dst = static_cast<uchar*>(g.u->handle) + g.offset;
+            CUDA4DNN_CHECK_CUDA(cudaMemcpyAsync(dst, staged.data, nbytes, cudaMemcpyHostToDevice,
+                                                cudaInfo->context.stream.get()));
         }
         cudaArgHostDirty[idx] = 0;
         cudaArgDeviceDirty[idx] = 0;
@@ -1411,22 +1694,29 @@ void Net::Impl::cudaDownloadArg(Arg arg, Mat& hostMat)
     if (idx < 0 || idx >= (int)cudaArgDeviceDirty.size())
         return;
     if (cudaArgDeviceDirty[idx]) {
-        cuda::GpuMatND& g = cudaArgBuffers[idx];
-        cuda::Stream s = wrapCudaStream(cudaInfo->context.stream);
+        const UMat& g = cudaDeviceBuffer(arg);
         Mat dst = asAtLeast1D(hostMat);   // fill the scalar's storage through a 1D header
+        cudaInfo->context.stream.synchronize();
         if (g.type() == dst.type()) {
-            g.download(dst, s);
-            cudaInfo->context.stream.synchronize();  // host read follows immediately
+            dst.fitSameSize(g, g.type());
+            g.copyTo(dst);
         } else {
             // device stores half: copy down, then convert up to the host FP32 tensor.
             Mat tmp;
-            g.download(tmp, s);
-            cudaInfo->context.stream.synchronize();
+            g.copyTo(tmp);
             tmp.convertTo(dst, dst.type());
         }
         cudaArgDeviceDirty[idx] = 0;
         cudaArgHostDirty[idx] = 0;
     }
+}
+
+void Net::Impl::cudaGraphReset()
+{
+    if (cudaGraphExec)
+        cudaGraphExecDestroy(cudaGraphExec);
+    cudaGraphExec = nullptr;
+    cudaGraphInputShapes.clear();
 }
 
 static void forwardOpCUDA(Net::Impl* netimpl, GraphImpl* gimpl, size_t opidx,
@@ -1435,10 +1725,19 @@ static void forwardOpCUDA(Net::Impl* netimpl, GraphImpl* gimpl, size_t opidx,
 {
     Ptr<Layer> exec = gimpl->exec_[opidx];
     CV_Assert(exec && netimpl->cudaInfo);
-    std::vector<cuda::GpuMatND> inpG(inputs.size()), outG(outputs.size());
+    for (size_t i = 0; i < outputs.size(); i++) {
+        if (outMats[i].total() == 0) {
+            for (size_t k = 0; k < outputs.size(); k++)
+                netimpl->cudaSetHostDirty(outputs[k]);
+            return;
+        }
+    }
+    std::vector<UMat> inpG(inputs.size()), outG(outputs.size());
     for (size_t i = 0; i < inputs.size(); i++) {
+        if (inpMats[i].empty())
+            continue;
         netimpl->cudaUploadArg(inputs[i], inpMats[i]);   // H2D only if host-authoritative
-        inpG[i] = netimpl->cudaArgBuffers[inputs[i].idx];
+        inpG[i] = netimpl->cudaDeviceBuffer(inputs[i]);
     }
     for (size_t i = 0; i < outputs.size(); i++) {
         outG[i] = netimpl->getCudaArgBuffer(outputs[i], outMats[i]);
@@ -1459,7 +1758,9 @@ static Mat sliceScanAxis(const Mat& m, int axis, int idx)
     std::vector<int> ns;
     for (int d = 0; d < m.dims; d++)
         if (d != axis) ns.push_back(m.size[d]);
-    if (ns.empty()) ns.push_back(1);
+    // A rank-1 scan input slices to a true scalar, not to [1].
+    if (ns.empty())
+        return sub.reshape(0, 0, nullptr);
     return sub.reshape(0, (int)ns.size(), &ns[0]);
 }
 
@@ -1538,7 +1839,47 @@ void Net::Impl::forwardGraph(Ptr<Graph>& graph, InputArrayOfArrays inputs_,
     }
 #endif
 
-    for (size_t opidx = 0; opidx < nops; opidx++) {
+    // A main graph running fully on CUDA with static shapes is recorded as one CUDA Graph on its
+    // second forward with the same input shapes, then replayed: one launch instead of one per kernel.
+    bool replay = false;
+#ifdef HAVE_CUDA
+    bool record = false;
+    // ends a recording that an exception interrupted, so the stream stays usable
+    struct EndCaptureOnError {
+        cudaStream_t stream = nullptr;
+        ~EndCaptureOnError() {
+            cudaGraph_t interrupted = nullptr;
+            if (stream && cudaStreamEndCapture(stream, &interrupted) == cudaSuccess && interrupted)
+                cudaGraphDestroy(interrupted);
+        }
+    } captureGuard;
+    if (isMainGraph && cudaPoolTemps && tracingMode == DNN_TRACE_NONE && profilingMode == DNN_PROFILE_NONE) {
+        std::vector<MatShape> inputShapes(n_gr_inputs);
+        for (i = 0; i < n_gr_inputs; i++)
+            inputShapes[i] = argTensor(gr_inputs[i]).shape();
+        if (inputShapes != cudaGraphInputShapes) {
+            cudaGraphReset();
+            cudaGraphInputShapes = inputShapes;
+        } else {
+            replay = cudaGraphExec != nullptr;
+            // a dynamic op reads values on the host mid-forward, which a recording cannot hold
+            record = !replay && std::none_of(prog.begin(), prog.end(), [](const Ptr<LayerInfo>& op) {
+                return op && op->dynamicOutputShapes();
+            });
+        }
+        if (replay || record) {
+            // the graph holds device work only, so the inputs are uploaded before it
+            for (i = 0; i < n_gr_inputs; i++)
+                cudaUploadArg(gr_inputs[i], argTensor(gr_inputs[i]));
+        }
+        if (record) {
+            CUDA4DNN_CHECK_CUDA(cudaStreamBeginCapture(cudaInfo->context.stream.get(), cudaStreamCaptureModeThreadLocal));
+            captureGuard.stream = cudaInfo->context.stream.get();
+        }
+    }
+#endif
+
+    for (size_t opidx = 0; !replay && opidx < nops; opidx++) {
         const Ptr<LayerInfo>& op = prog.at(opidx);
         if (!op) // in theory we shouldn't have any 'nops' at this stage, but just in case we skip them.
             continue;
@@ -1559,13 +1900,20 @@ void Net::Impl::forwardGraph(Ptr<Graph>& graph, InputArrayOfArrays inputs_,
         outMats.clear();
         outOrigData.clear();
 
+        // a dynamic op on CUDA is sized from its value inputs, read on the host: all but the
+        // first, or the only one of a single-input op such as ConstantOfShape
+        const bool dynamicOnCuda = opBackend == DNN_BACKEND_CUDA && op->dynamicOutputShapes();
+
         for (i = 0; i < ninputs; i++) {
             Arg inp = inputs[i];
 #ifdef HAVE_CUDA
             // CPU op: bring any device-resident input back to host before reading its
             // shape/data. This must happen before allocateLayerOutputs(), which may fit()
             // an in-place op's output onto this very buffer and rewrite its header.
-            if (opBackend != DNN_BACKEND_CUDA)
+            // A host Shape op reads only the header, which the host shadow already carries.
+            const bool headerOnly = opidx < gimpl->hostShapeOp_.size() && gimpl->hostShapeOp_[opidx] &&
+                                    op->type == "Shape";
+            if (!headerOnly && (opBackend != DNN_BACKEND_CUDA || (dynamicOnCuda && (i > 0 || ninputs == 1))))
                 cudaDownloadArg(inp, argTensor(inp));
 #endif
             const Mat& m = argTensor(inp);
@@ -1582,7 +1930,8 @@ void Net::Impl::forwardGraph(Ptr<Graph>& graph, InputArrayOfArrays inputs_,
                 traceArg(strm_, "Input", i, inp, false);
             }
         }
-        bool dynamicOutShapes = op->dynamicOutputShapes();
+        // with its value inputs on the host, a dynamic op on CUDA is allocated like a static one
+        bool dynamicOutShapes = op->dynamicOutputShapes() && !dynamicOnCuda;
         if (!dynamicOutShapes) {
             allocateLayerOutputs(op, inpTypes, inpShapes, outTypes, outShapes, outOrigData, outMats,
                                  tempTypes, tempShapes, tempMats, scratchBufs, true);
@@ -1784,9 +2133,11 @@ void Net::Impl::forwardGraph(Ptr<Graph>& graph, InputArrayOfArrays inputs_,
                     int ax = oax.empty() ? 0 : oax[k];
                     bool rev = !odir.empty() && odir[k] != 0;
                     // 0-D scalar output is stored as [1]; drop it so T scalars stack to [T], not [T,1].
+                    // reshape() on an already-0-D Mat would promote it back to 1x1, so skip those.
                     if (k < (int)orank.size() && orank[k] == 0) {
                         for (Mat& e : history[k])
-                            e = e.reshape(0, 0, nullptr);
+                            if (e.dims != 0)
+                                e = e.reshape(0, 0, nullptr);
                     }
                     outMats[S + k] = stackScanAxis(history[k], ax, rev);
                 }
@@ -1872,6 +2223,41 @@ void Net::Impl::forwardGraph(Ptr<Graph>& graph, InputArrayOfArrays inputs_,
         }
     }
 
+#ifdef HAVE_CUDA
+    if (record) {
+        cudaGraph_t recorded = nullptr;
+        captureGuard.stream = nullptr;
+        CUDA4DNN_CHECK_CUDA(cudaStreamEndCapture(cudaInfo->context.stream.get(), &recorded));
+#if CUDART_VERSION >= 12000
+        const cudaError_t status = cudaGraphInstantiate(&cudaGraphExec, recorded, 0);
+#else
+        const cudaError_t status = cudaGraphInstantiate(&cudaGraphExec, recorded, nullptr, nullptr, 0);
+#endif
+        cudaGraphDestroy(recorded);
+        CUDA4DNN_CHECK_CUDA(status);
+    }
+    if (replay || record) {
+        // recording runs nothing, so the graph is launched for this forward too
+        CUDA4DNN_CHECK_CUDA(cudaGraphLaunch(cudaGraphExec, cudaInfo->context.stream.get()));
+        for (const Ptr<LayerInfo>& op : prog) {
+            if (!op)
+                continue;
+            for (const Arg& out : op->outputs) {
+                cudaArgDeviceDirty[out.idx] = 1;
+                cudaArgHostDirty[out.idx] = 0;
+            }
+        }
+    }
+    if (isMainGraph && cudaPoolTemps) {
+        // the outputs are read next anyway, so this sync only moves the wait earlier
+        cudaInfo->context.stream.synchronize();
+        if (*cudaInfo->errorFlag) {
+            *cudaInfo->errorFlag = 0;
+            CV_Error(Error::StsOutOfRange, "DNN/CUDA: Gather: some of indices are outside of range");
+        }
+    }
+#endif
+
     std::vector<Mat>& outputsVec = outputs_.getMatVecRef();
     outputsVec.resize(n_gr_outputs);
     for (i = 0; i < n_gr_outputs; i++) {
@@ -1892,10 +2278,9 @@ void Net::Impl::forwardGraph(Ptr<Graph>& graph, InputArrayOfArrays inputs_,
                 outm.copyTo(outputsVec[i]);
             }
             // Narrow to the declared output dtype when an op computed in a wider type.
-            // Half is excepted: the graph was widened, so narrowing would only lose precision.
+            // Half included: the graph runs widened for lack of half kernels, but callers type
+            // their buffers off the model's declared output.
             int declaredOutType = i < mainGraphOutTypes.size() ? mainGraphOutTypes[i] : -1;
-            if (!enableFP16 && (declaredOutType == CV_16F || declaredOutType == CV_16BF))
-                declaredOutType = -1;
             if (declaredOutType >= 0 && !outputsVec[i].empty() &&
                 outputsVec[i].depth() != CV_MAT_DEPTH(declaredOutType))
             {
@@ -1941,6 +2326,11 @@ void Net::Impl::useCounts(std::vector<int>& usecounts) const
     usecounts.assign(nargs, 0);
     usecounts[0] = 1; // empty Arg() is always useful
     updateUseCounts(mainGraph, usecounts);
+    // pinned interior tensors must not have their buffers reused (forward-to-layer)
+    for (const Arg& a : pinnedArgs) {
+        if (a.idx > 0 && a.idx < (int)usecounts.size())
+            usecounts[a.idx]++;
+    }
 }
 
 int Net::Impl::updateGraphOfs(const Ptr<Graph>& graph, int currofs, bool ismain)
@@ -2145,7 +2535,7 @@ bool Net::Impl::tryInferGraphShapes(const Ptr<Graph>& graph,
 
             if (adata.kind == DNN_ARG_CONST || adata.kind == DNN_ARG_EMPTY) {
                 shape = adata.shape;
-                type = adata.type;
+                type = adata.type < 0 ? Mat().type() : adata.type;
 
                 // unnecessary, but nice to have for consistency
                 shapeCache[inp.idx] = shape;

@@ -713,7 +713,7 @@ void FastX::detectImpl(const cv::Mat& _gray_image,
 
     //for each scale
     const int num_scales = parameters.max_scale-parameters.min_scale+1;
-    const int diag = int(sqrt(gray_image.rows*gray_image.rows+gray_image.cols*gray_image.cols));
+    const int diag = int(std::sqrt(gray_image.rows*gray_image.rows+gray_image.cols*gray_image.cols));
     const cv::Size size(diag,diag);
     const int num = int(0.5001*CV_PI/parameters.resolution);
 
@@ -2004,14 +2004,14 @@ bool Chessboard::Board::estimatePoint(const cv::Point2f &p0,const cv::Point2f &p
     // use 1D homography to find fith point minimizing square error
     if(p0 == p1 || p0 == p2 || p0 == p3 || p1 == p2 || p1 == p3 || p2 == p3 )
         return false;
-    static const cv::Mat src = (cv::Mat_<double>(1,4) << 0,10,20,30);
+    static const cv::Mat src = cv::Mat_<double>({1, 4}, {0,10,20,30});
     cv::Point2f p01 = p1-p0;
     cv::Point2f p02 = p2-p0;
     cv::Point2f p03 = p3-p0;
     float a = float(cv::norm(p01));
     float b = float(cv::norm(p02));
     float c = float(cv::norm(p03));
-    cv::Mat dst = (cv::Mat_<double>(1,4) << 0,a,b,c);
+    cv::Mat dst = cv::Mat_<double>({1, 4}, {0,a,b,c});
     cv::Mat h = findHomography1D(src,dst);
     float d = float((h.at<double>(0,0)*40+h.at<double>(0,1))/(h.at<double>(1,0)*40+h.at<double>(1,1)));
     cv::Point2f p12 = p2-p1;
@@ -3048,7 +3048,7 @@ std::vector<cv::Point2f> Chessboard::Board::getContour()const
                 last = 1;
                 break;
             }
-            /* fallthrough */
+            [[fallthrough]];
         case 2: // right
             if(iter.right(true))
             {
@@ -3058,7 +3058,7 @@ std::vector<cv::Point2f> Chessboard::Board::getContour()const
                 last = 2;
                 break;
             }
-            /* fallthrough */
+            [[fallthrough]];
         case 3: // bottom
             if(iter.bottom(true))
             {
@@ -3068,7 +3068,7 @@ std::vector<cv::Point2f> Chessboard::Board::getContour()const
                 last = 3;
                 break;
             }
-            /* fallthrough */
+            [[fallthrough]];
         case 4: // left
             if(iter.left(true))
             {
@@ -3447,7 +3447,7 @@ void Chessboard::findKeyPoints(const cv::Mat& image, std::vector<KeyPoint>& keyp
         const std::vector<float> &angles_i3 = *iter2;
         if(angles_i3.size() != 2)// || pt.response < noise)
             continue;
-        int result = testPointSymmetry(image,pt.pt,pt.size*0.7F,std::max(10.0F,sqrt(pt.response)+0.5F*pt.size));
+        int result = testPointSymmetry(image,pt.pt,pt.size*0.7F,std::max(10.0F,std::sqrt(pt.response)+0.5F*pt.size));
         if(result > MAX_SYMMETRY_ERRORS)
             continue;
         else if(result > 3)
@@ -3684,7 +3684,7 @@ Chessboard::Board Chessboard::detectImpl(const Mat& gray,std::vector<cv::Mat> &f
         float white_angle =  fabs(angles_i.front());  // angle is negative if black --> clockwise
         float black_angle =  fabs(angles_i.back());   // angle is negative if black --> clockwise
         if(angles_i.front() < 0)                 // ensure white angle is first
-            swap(white_angle,black_angle);
+            std::swap(white_angle,black_angle);
 
         std::vector<Board> boards;
         generateBoards(flann_index, data,*points_iter,white_angle,black_angle,min_response,gray,boards);

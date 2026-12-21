@@ -41,11 +41,18 @@
 
 #include "test_precomp.hpp"
 
+#if !defined(OPENCV_DISABLE_THREAD_SUPPORT)
+#include <thread>
+#endif
+
 namespace opencv_test { namespace {
 
 typedef tuple<Size> OFParams;
 typedef TestWithParam<OFParams> DenseOpticalFlow_DIS;
 typedef TestWithParam<OFParams> DenseOpticalFlow_VariationalRefinement;
+
+typedef tuple<Size, int, int> FarnebackOFParams;  // size, polyN, flags
+typedef TestWithParam<FarnebackOFParams> DenseOpticalFlow_FarnebackMT;
 
 TEST_P(DenseOpticalFlow_DIS, MultithreadReproducibility)
 {
@@ -156,5 +163,114 @@ TEST_P(DenseOpticalFlow_VariationalRefinement, MultithreadReproducibility)
 }
 
 INSTANTIATE_TEST_CASE_P(FullSet, DenseOpticalFlow_VariationalRefinement, Values(szODD, szQVGA));
+
+#if !defined(OPENCV_DISABLE_THREAD_SUPPORT)
+// One instance with expansion reuse enabled, driven by several threads on independent sequences.
+TEST(DenseOpticalFlow_Farneback, ReuseConcurrentCalls)
+{
+    const int threads = 4, pairs = 6;
+    std::vector<std::vector<Mat> > frames(threads), actual(threads);
+    for( int t = 0; t < threads; t++ )
+    {
+        actual[t].resize(pairs);
+        for( int i = 0; i <= pairs; i++ )
+        {
+            Mat frame(48, 64, CV_8U);
+            theRNG().fill(frame, RNG::UNIFORM, 0, 256);
+            GaussianBlur(frame, frame, Size(9, 9), 3, 3);
+            frames[t].push_back(frame);
+        }
+    }
+
+    Ptr<FarnebackOpticalFlow> algo =
+        FarnebackOpticalFlow::create(3, 0.5, false, 9, 3, 5, 1.1, OPTFLOW_FARNEBACK_REUSE_EXPANSION);
+    std::vector<std::thread> workers;
+    for( int t = 0; t < threads; t++ )
+        workers.push_back(std::thread([&, t]() {
+            for( int i = 0; i < pairs; i++ )
+                algo->calc(frames[t][i], frames[t][i + 1], actual[t][i]);
+        }));
+    for( size_t t = 0; t < workers.size(); t++ )
+        workers[t].join();
+
+    Ptr<FarnebackOpticalFlow> fresh = FarnebackOpticalFlow::create(3, 0.5, false, 9, 3, 5, 1.1, 0);
+    for( int t = 0; t < threads; t++ )
+        for( int i = 0; i < pairs; i++ )
+        {
+            Mat expected;
+            fresh->calc(frames[t][i], frames[t][i + 1], expected);
+            ASSERT_EQ(expected.size(), actual[t][i].size()) << "thread " << t << ", pair " << i;
+            EXPECT_EQ(0, cvtest::norm(expected, actual[t][i], NORM_INF))
+                << "thread " << t << ", pair " << i;
+        }
+}
+#endif
+
+namespace {
+
+void makeFarnebackFramePair(Size size, Mat& frame1, Mat& frame2)
+{
+    RNG rng(0);
+
+    Mat texture(Size(size.width >> 3, size.height >> 3), CV_8U);
+    rng.fill(texture, RNG::UNIFORM, Scalar::all(0), Scalar::all(256));
+    resize(texture, frame1, size, 0, 0, INTER_LINEAR);
+
+    Mat disp(Size(size.width >> 4, size.height >> 4), CV_32FC2);
+    rng.fill(disp, RNG::NORMAL, Scalar::all(0), Scalar::all(3));
+    resize(disp, disp, size, 0, 0, INTER_CUBIC);
+    for (int y = 0; y < disp.rows; y++)
+        for (int x = 0; x < disp.cols; x++)
+            disp.at<Vec2f>(y, x) += Vec2f((float)x, (float)y);
+
+    remap(frame1, frame2, disp, Mat(), INTER_LINEAR, BORDER_REPLICATE);
+}
+
+struct NumThreadsScope
+{
+    explicit NumThreadsScope(int n) : nprev(cv::getNumThreads()) {
+        cv::setNumThreads(n);
+    }
+    ~NumThreadsScope() {
+        cv::setNumThreads(nprev);
+    }
+private:
+    int nprev;
+};
+
+} // namespace
+
+TEST_P(DenseOpticalFlow_FarnebackMT, MultithreadReproducibility)
+{
+    FarnebackOFParams params = GetParam();
+    Size size = get<0>(params);
+    int polyN = get<1>(params);
+    int flags = get<2>(params);
+    double polySigma = polyN == 5 ? 1.1 : 1.5;
+
+    Mat frame1, frame2;
+    makeFarnebackFramePair(size, frame1, frame2);
+
+    Mat resSingleThread, resMultiThread;
+    {
+        NumThreadsScope threads(1);
+        calcOpticalFlowFarneback(frame1, frame2, resSingleThread, 0.5, 3, 15, 3, polyN, polySigma, flags);
+    }
+    {
+        NumThreadsScope threads(std::max(2, cv::getNumThreads()));
+        calcOpticalFlowFarneback(frame1, frame2, resMultiThread, 0.5, 3, 15, 3, polyN, polySigma, flags);
+    }
+
+    ASSERT_EQ(CV_32FC2, resSingleThread.type());
+    ASSERT_EQ(size, resSingleThread.size());
+    EXPECT_EQ(0, cv::norm(resSingleThread, resMultiThread, NORM_INF));
+
+    EXPECT_GT(cv::norm(resSingleThread, NORM_INF), 0.0);
+}
+
+static const Size szOddLarge(417, 333);
+
+INSTANTIATE_TEST_CASE_P(FullSet, DenseOpticalFlow_FarnebackMT,
+    Combine(Values(szODD, szOddLarge, szVGA), Values(5, 7), Values(0, (int)OPTFLOW_FARNEBACK_GAUSSIAN)));
 
 }} // namespace

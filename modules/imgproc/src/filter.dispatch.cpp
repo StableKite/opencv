@@ -12,6 +12,7 @@
 //
 // Copyright (C) 2000-2008, Intel Corporation, all rights reserved.
 // Copyright (C) 2009, Willow Garage Inc., all rights reserved.
+// Copyright (C) 2025, Advanced Micro Devices, all rights reserved.
 // Third party copyrights are property of their respective owners.
 //
 // Redistribution and use in source and binary forms, with or without modification,
@@ -70,6 +71,10 @@ BaseColumnFilter::BaseColumnFilter() : ksize(-1), anchor(-1) {}
 BaseColumnFilter::~BaseColumnFilter() {}
 void BaseColumnFilter::reset() {}
 
+BaseRowColumnFilter::BaseRowColumnFilter() { ksize = anchor = -1; minWidth = 0; }
+BaseRowColumnFilter::~BaseRowColumnFilter() {}
+void BaseRowColumnFilter::reset() {}
+
 BaseFilter::BaseFilter() : ksize(-1, -1), anchor(-1, -1) {}
 BaseFilter::~BaseFilter() {}
 void BaseFilter::reset() {}
@@ -85,6 +90,7 @@ FilterEngine::FilterEngine()
 FilterEngine::FilterEngine( const Ptr<BaseFilter>& _filter2D,
                             const Ptr<BaseRowFilter>& _rowFilter,
                             const Ptr<BaseColumnFilter>& _columnFilter,
+                            const Ptr<BaseRowColumnFilter>& _rowColumnFilter,
                             int _srcType, int _dstType, int _bufType,
                             int _rowBorderType, int _columnBorderType,
                             const Scalar& _borderValue )
@@ -92,7 +98,7 @@ FilterEngine::FilterEngine( const Ptr<BaseFilter>& _filter2D,
       rowBorderType(BORDER_REPLICATE), columnBorderType(BORDER_REPLICATE),
       borderElemSize(0), bufStep(0), startY(0), startY0(0), endY(0), rowCount(0), dstY(0)
 {
-    init(_filter2D, _rowFilter, _columnFilter, _srcType, _dstType, _bufType,
+    init(_filter2D, _rowFilter, _columnFilter, _rowColumnFilter, _srcType, _dstType, _bufType,
          _rowBorderType, _columnBorderType, _borderValue);
 }
 
@@ -104,6 +110,7 @@ FilterEngine::~FilterEngine()
 void FilterEngine::init( const Ptr<BaseFilter>& _filter2D,
                          const Ptr<BaseRowFilter>& _rowFilter,
                          const Ptr<BaseColumnFilter>& _columnFilter,
+                         const Ptr<BaseRowColumnFilter>& _rowColumnFilter,
                          int _srcType, int _dstType, int _bufType,
                          int _rowBorderType, int _columnBorderType,
                          const Scalar& _borderValue )
@@ -120,6 +127,7 @@ void FilterEngine::init( const Ptr<BaseFilter>& _filter2D,
     filter2D = _filter2D;
     rowFilter = _rowFilter;
     columnFilter = _columnFilter;
+    rowColumnFilter = _rowColumnFilter;
 
     if( _columnBorderType < 0 )
         _columnBorderType = _rowBorderType;
@@ -145,7 +153,12 @@ void FilterEngine::init( const Ptr<BaseFilter>& _filter2D,
     CV_Assert( 0 <= anchor.x && anchor.x < ksize.width &&
                0 <= anchor.y && anchor.y < ksize.height );
 
-    borderElemSize = srcElemSize/(CV_MAT_DEPTH(srcType) >= CV_32S ? sizeof(int) : 1);
+    // borderTab keeps the source offsets of the border elements of one row. FilterEngine__proceed()
+    // reads them as int offsets when borderElemSize*sizeof(int) is the element size, and as byte
+    // offsets in all other cases. An element whose channel type is smaller than int uses the byte
+    // form, so borderElemSize is the full element size in bytes there.
+    borderElemSize = CV_ELEM_SIZE1(srcType) >= (int)sizeof(int) ?
+                     srcElemSize/(int)sizeof(int) : srcElemSize;
     int borderLength = std::max(ksize.width - 1, 1);
     borderTab.resize(borderLength*borderElemSize);
 
@@ -386,7 +399,7 @@ Ptr<FilterEngine> createSeparableLinearFilter(
     Ptr<BaseColumnFilter> _columnFilter = getLinearColumnFilter(
         _bufType, _dstType, columnKernel, _anchor.y, ctype, _delta, bits );
 
-    return Ptr<FilterEngine>( new FilterEngine(Ptr<BaseFilter>(), _rowFilter, _columnFilter,
+    return Ptr<FilterEngine>( new FilterEngine(Ptr<BaseFilter>(), _rowFilter, _columnFilter,  Ptr<BaseRowColumnFilter>(),
         _srcType, _dstType, _bufType, _rowBorderType, _columnBorderType, _borderValue ));
 }
 
@@ -925,6 +938,8 @@ static bool ocl_sepFilter2D_SinglePass(InputArray _src, OutputArray _dst,
     //CV_Assert(src.u != dst.u && "Inplace processing is not allowed with UMat");
     if (src.u == dst.u)
     {
+        if (src.isSubmatrix())
+            return false;
         CV_LOG_ONCE_WARNING(NULL, "sepFilter2D: inplace arguments are not allowed for non-inplace operations. Performance impact warning.");
         src = src.clone();
     }
@@ -933,7 +948,7 @@ static bool ocl_sepFilter2D_SinglePass(InputArray _src, OutputArray _dst,
     Point origin;
     src.locateROI(wholeSize, origin);
 
-    k.args(ocl::KernelArg::PtrReadOnly(src), (int)src_step, origin.x, origin.y,
+    k.args(ocl::KernelArg::PtrReadOnly(src), (int)src.step, origin.x, origin.y,
            wholeSize.height, wholeSize.width, ocl::KernelArg::WriteOnly(dst),
            static_cast<float>(delta * (1u << (2 * shift_bits))));
 
@@ -1007,7 +1022,7 @@ bool ocl_sepFilter2D(
             kernelY.cols <= 21 && kernelX.cols <= 21 &&
             imgSize.width > optimizedSepFilterLocalWidth + anchor.x &&
             imgSize.height > optimizedSepFilterLocalHeight + anchor.y &&
-            (!(borderType & BORDER_ISOLATED) || _src.offset() == 0) &&
+            (!(borderType & BORDER_ISOLATED) || !_src.isSubmatrix()) &&
             anchor == Point(kernelX.cols >> 1, kernelY.cols >> 1) &&
             OCL_PERFORMANCE_CHECK(d.isIntel()),  // TODO FIXIT
             ocl_sepFilter2D_SinglePass(
@@ -1081,7 +1096,7 @@ bool ocl_sepFilter2D_BitExact(
             kernelY.cols <= 21 && kernelX.cols <= 21 &&
             imgSize.width > optimizedSepFilterLocalWidth + anchor.x &&
             imgSize.height > optimizedSepFilterLocalHeight + anchor.y &&
-            (!(borderType & BORDER_ISOLATED) || _src.offset() == 0) &&
+            (!(borderType & BORDER_ISOLATED) || !_src.isSubmatrix()) &&
             anchor == Point(kernelX.cols >> 1, kernelY.cols >> 1) &&
             OCL_PERFORMANCE_CHECK(d.isIntel()),  // TODO FIXIT
             ocl_sepFilter2D_SinglePass(
@@ -1160,7 +1175,7 @@ Ptr<cv::FilterEngine> createLinearFilter(
         kernel, _anchor, _delta, bits);
 
     return makePtr<FilterEngine>(_filter2D, Ptr<BaseRowFilter>(),
-        Ptr<BaseColumnFilter>(), _srcType, _dstType, _srcType,
+        Ptr<BaseColumnFilter>(), Ptr<BaseRowColumnFilter>(), _srcType, _dstType, _srcType,
         _rowBorderType, _columnBorderType, _borderValue );
 }
 

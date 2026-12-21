@@ -4,6 +4,22 @@ namespace opencv_test
 {
 using namespace perf;
 
+PERF_TEST_P(Size_MatType, CopyMakeBorder_Values,
+            testing::Combine(testing::Values(szVGA, sz1080p),
+                             testing::Values(CV_8UC(9), CV_32FC(9))))
+{
+    const Size size = get<0>(GetParam());
+    const int type = get<1>(GetParam());
+    Mat src(size, type), dst(size.height + 32, size.width + 32, type);
+    const Mat1d values({1, 9}, {0, 1, 2, 3, 4, 5, 6, 7, 8});
+    declare.in(src, WARMUP_RNG).out(dst);
+
+    TEST_CYCLE()
+        copyMakeBorderWithBorderValues(src, dst, 16, 16, 16, 16, BORDER_CONSTANT, values);
+
+    SANITY_CHECK_NOTHING();
+}
+
 PERF_TEST_P(Size_MatType, Mat_Eye,
             testing::Combine(testing::Values(TYPICAL_MAT_SIZES),
                              testing::Values(TYPICAL_MAT_TYPES))
@@ -99,7 +115,7 @@ PERF_TEST_P(Size_MatType, Mat_Clone_Roi,
 
 PERF_TEST_P(Size_MatType, Mat_CopyToWithMask,
             testing::Combine(testing::Values(::perf::sz1080p, ::perf::szODD),
-                             testing::Values(CV_8UC1, CV_8UC2, CV_8UC3, CV_16UC1, CV_16UC3, CV_32SC1, CV_32SC2, CV_32FC4))
+                             testing::Values(CV_8UC1, CV_8UC2, CV_8UC3, CV_16UC1, CV_16UC3, CV_32SC1, CV_32SC2, CV_32FC3, CV_32FC4))
             )
 {
     const Size_MatType_t params = GetParam();
@@ -117,9 +133,29 @@ PERF_TEST_P(Size_MatType, Mat_CopyToWithMask,
     SANITY_CHECK(dst);
 }
 
+PERF_TEST_P(Size_MatType, Mat_SetToUniform,
+            testing::Combine(testing::Values(Size(8, 8), Size(456, 123), Size(1920, 1080)),
+                             testing::Values(CV_8UC1, CV_8UC3)))
+{
+    const Size size = get<0>(GetParam());
+    const int type = get<1>(GetParam());
+    const Scalar value = Scalar::all(27);
+    Mat dst(size, type, Scalar::all(0));
+
+    declare.out(dst);
+    TEST_CYCLE_MULTIRUN(10)
+    {
+        dst.setTo(value);
+    }
+
+    const Mat expected(size, type, value);
+    EXPECT_EQ(0, cv::norm(dst, expected, NORM_INF));
+    SANITY_CHECK_NOTHING();
+}
+
 PERF_TEST_P(Size_MatType, Mat_SetToWithMask,
             testing::Combine(testing::Values(TYPICAL_MAT_SIZES),
-                             testing::Values(CV_8UC1, CV_8UC2))
+                             testing::Values(CV_8UC1, CV_8UC2, CV_8UC3, CV_8UC4, CV_16UC3, CV_16UC4, CV_32FC3, CV_32FC4))
             )
 {
     const Size_MatType_t params = GetParam();

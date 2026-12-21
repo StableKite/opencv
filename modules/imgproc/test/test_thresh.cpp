@@ -261,4 +261,124 @@ TEST(Imgproc_AdaptiveThreshold, gauss_inv)
     EXPECT_EQ(0, cv::norm(result, gt, NORM_INF));
 }
 
+typedef testing::TestWithParam< tuple<perf::MatDepth, int> > Imgproc_Threshold_Unsupported_Depth;
+
+// UMat input must be rejected for the same depths as Mat input
+TEST_P(Imgproc_Threshold_Unsupported_Depth, umat)
+{
+    const int type = CV_MAKETYPE(get<0>(GetParam()), 1);
+    const int threshType = get<1>(GetParam());
+
+    Mat src = Mat::zeros(64, 64, type), dst;
+    EXPECT_THROW(cv::threshold(src, dst, 3, 10, threshType), cv::Exception);
+
+    UMat usrc = src.getUMat(ACCESS_READ), udst;
+    EXPECT_THROW(cv::threshold(usrc, udst, 3, 10, threshType), cv::Exception);
+
+    UMat umask(src.size(), CV_8UC1, Scalar::all(255)), udst_masked(src.size(), type, Scalar::all(0));
+    EXPECT_THROW(cv::thresholdWithMask(usrc, udst_masked, umask, 3, 10, threshType), cv::Exception);
+}
+
+INSTANTIATE_TEST_CASE_P(/*nothing*/, Imgproc_Threshold_Unsupported_Depth,
+    testing::Combine(
+        testing::Values(CV_16F, CV_16BF, CV_Bool, CV_64U, CV_64S, CV_32U),//depth
+        testing::Values(THRESH_BINARY, THRESH_TRUNC)// threshTypes
+    )
+);
+
+// A 0D Mat holds one element and has no rows. threshold must handle it like the same element as a 1x1 matrix.
+typedef testing::TestWithParam<perf::MatDepth> Imgproc_Threshold_0D;
+
+TEST_P(Imgproc_Threshold_0D, regression)
+{
+    const int depth = GetParam();
+    double v = 7;
+    const Mat v64(0, nullptr, CV_64F, &v);
+    Mat src;
+    v64.convertTo(src, depth);
+    ASSERT_EQ(0, src.dims);
+    const Mat src2d = src.reshape(0, 1);
+    ASSERT_EQ(2, src2d.dims);
+
+    for (int type : {THRESH_BINARY, THRESH_BINARY_INV, THRESH_TRUNC, THRESH_TOZERO, THRESH_TOZERO_INV})
+    {
+        for (double thresh : {5., 9.})
+        {
+            Mat dst, expected;
+            double t = 0;
+            ASSERT_NO_THROW(t = cv::threshold(src, dst, thresh, 10, type)) << "type=" << type << " thresh=" << thresh;
+            const double expectedT = cv::threshold(src2d, expected, thresh, 10, type);
+            EXPECT_EQ(expectedT, t);
+            EXPECT_EQ(0, cvtest::norm(dst, expected, NORM_INF)) << "type=" << type << " thresh=" << thresh;
+
+            uchar m = 255;
+            const Mat mask(0, nullptr, CV_8U, &m);
+            Mat dstMasked = Mat::zeros(1, 1, src.type());
+            ASSERT_NO_THROW(cv::thresholdWithMask(src, dstMasked, mask, thresh, 10, type)) << "type=" << type;
+            EXPECT_EQ(0, cvtest::norm(dstMasked, expected, NORM_INF)) << "masked, type=" << type << " thresh=" << thresh;
+        }
+    }
+
+    if (depth == CV_8U)
+    {
+        for (int autoType : {THRESH_OTSU, THRESH_TRIANGLE})
+        {
+            Mat dst, expected;
+            double t = 0;
+            ASSERT_NO_THROW(t = cv::threshold(src, dst, 0, 255, THRESH_BINARY | autoType)) << "auto=" << autoType;
+            EXPECT_EQ(cv::threshold(src2d, expected, 0, 255, THRESH_BINARY | autoType), t);
+            EXPECT_EQ(0, cvtest::norm(dst, expected, NORM_INF)) << "auto=" << autoType;
+        }
+    }
+}
+
+INSTANTIATE_TEST_CASE_P(/*nothing*/, Imgproc_Threshold_0D, testing::Values(CV_8U, CV_16S, CV_16U, CV_32F, CV_64F));
+
+typedef testing::TestWithParam<std::tuple<int, int, int> > Imgproc_Threshold_Masked_OutOfRange;
+
+TEST_P(Imgproc_Threshold_Masked_OutOfRange, preserves_unmasked_pixels)
+{
+    const int depth = get<0>(GetParam());
+    const int cn = get<1>(GetParam());
+    const int threshType = get<2>(GetParam());
+
+    const Size sz(16, 16);
+    Mat src(sz, CV_MAKETYPE(depth, cn));
+    cv::randu(src, cv::Scalar::all(depth == CV_16S ? -100 : 0), cv::Scalar::all(200));
+
+    Mat mask = Mat::zeros(sz, CV_8UC1);
+    mask(Rect(4, 4, 8, 8)).setTo(255);
+
+    const double minThresh = depth == CV_16S ? (double)SHRT_MIN - 1.0 : -1.0;
+    const double maxThresh = depth == CV_8U ? 255.0 : depth == CV_16S ? (double)SHRT_MAX : (double)USHRT_MAX;
+    const Scalar sentinel = Scalar::all(42);
+
+    for (double thresh : { minThresh, maxThresh })
+    {
+        Mat dst(sz, src.type(), sentinel);
+        cv::thresholdWithMask(src, dst, mask, thresh, 100, threshType);
+
+        Mat ref(sz, src.type(), sentinel);
+        Mat fullThresh;
+        cv::threshold(src, fullThresh, thresh, 100, threshType);
+        fullThresh.copyTo(ref, mask);
+
+        // Unmasked pixels must remain at the sentinel value, masked pixels must match threshold()
+        Mat unmaskedMask;
+        cv::bitwise_not(mask, unmaskedMask);
+        EXPECT_EQ(0, cvtest::norm(dst, Mat(sz, src.type(), sentinel), NORM_INF, unmaskedMask))
+            << "unmasked modified: depth=" << depth << " cn=" << cn << " type=" << threshType << " thresh=" << thresh;
+        EXPECT_EQ(0, cvtest::norm(dst, ref, NORM_INF, mask))
+            << "masked mismatch: depth=" << depth << " cn=" << cn << " type=" << threshType << " thresh=" << thresh;
+    }
+}
+
+INSTANTIATE_TEST_CASE_P(/*nothing*/, Imgproc_Threshold_Masked_OutOfRange,
+    testing::Combine(
+        testing::Values(CV_8U, CV_16S, CV_16U),
+        testing::Values(1, 3),
+        testing::Values(THRESH_BINARY, THRESH_BINARY_INV, THRESH_TRUNC, THRESH_TOZERO, THRESH_TOZERO_INV)
+    )
+);
+
 }} // namespace

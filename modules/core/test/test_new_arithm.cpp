@@ -241,6 +241,77 @@ TEST(Core_EW_Slice, pow_f32_scalar_exp)
     EXPECT_LE(cvtest::norm(got, exp, NORM_INF), 1e-3);
 }
 
+typedef testing::TestWithParam<std::tuple<MatDepth, int, bool, bool, bool>> Core_EW_Pow;
+
+TEST_P(Core_EW_Pow, fractional_simd_boundaries)
+{
+    const int depth = std::get<0>(GetParam());
+    const int length = std::get<1>(GetParam());
+    const bool special = std::get<2>(GetParam());
+    const bool arrayExponent = std::get<3>(GetParam());
+    const bool alias = std::get<4>(GetParam());
+    const double positive[] = { 0.0625, 0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0 };
+    const double mixed[] = { 0.0625, 0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0,
+        -4.0, -1.0, -0.0, 0.0, std::numeric_limits<double>::quiet_NaN(),
+        -std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(), 16.0 };
+    const double powers[] = { -1.5, 0.5, 1.5, 2.5 };
+    Mat source64(1, length, CV_64F), powers64(1, length, CV_64F);
+    for (int x = 0; x < length; x++)
+    {
+        source64.at<double>(x) = special ? mixed[x % 16] : positive[x % 8];
+        powers64.at<double>(x) = arrayExponent ? powers[x % 4] : 1.5;
+    }
+    Mat image, exponents;
+    source64.convertTo(image, depth);
+    powers64.convertTo(exponents, depth);
+    Mat result = alias ? image : Mat();
+    if (arrayExponent)
+    {
+        TExpr program;
+        makeBinaryArithProgram(program, OP_POW, depth, depth, depth);
+        Mat inputs[] = { image, exponents };
+        program.exec(inputs, &result);
+    }
+    else
+    {
+        cv::pow(image, 1.5, result);
+    }
+    ASSERT_EQ(result.type(), image.type());
+    ASSERT_EQ(result.size(), image.size());
+    if (alias)
+    {
+        EXPECT_EQ(result.data, image.data);
+    }
+    Mat actual;
+    result.convertTo(actual, CV_64F);
+    const double tolerance = depth == CV_16F ? 1e-3 :
+        depth == CV_16BF ? 1e-2 : depth == CV_32F ? 2e-6 : 1e-12;
+    for (int x = 0; x < length; x++)
+    {
+        const double expected = std::pow(source64.at<double>(x),
+            powers64.at<double>(x));
+        const double value = actual.at<double>(x);
+        if (std::isnan(expected))
+        {
+            EXPECT_TRUE(std::isnan(value)) << "x=" << x;
+        }
+        else if (std::isinf(expected))
+        {
+            EXPECT_EQ(value, expected) << "x=" << x;
+        }
+        else
+        {
+            EXPECT_NEAR(value, expected, tolerance * std::abs(expected))
+                << "x=" << x;
+        }
+    }
+}
+
+INSTANTIATE_TEST_CASE_P(Core, Core_EW_Pow,
+    testing::Combine(testing::Values(CV_16F, CV_16BF, CV_32F, CV_64F),
+        testing::Values(1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 257),
+        testing::Bool(), testing::Bool(), testing::Bool()));
+
 // Row / column broadcasting (single channel) checked against repeat()+cv::add.
 TEST(Core_EW_Slice, broadcast_row_col)
 {
@@ -358,6 +429,188 @@ TEST(Core_EW_AddSub, saturation_s32_u32)
                 ASSERT_EQ(sum.at<int>(y, x), (int)std::min<int64_t>(std::max<int64_t>(rs, INT_MIN), INT_MAX)) << y << "," << x;
                 ASSERT_EQ(dif.at<int>(y, x), (int)std::min<int64_t>(std::max<int64_t>(rd, INT_MIN), INT_MAX)) << y << "," << x;
             }
+    }
+}
+
+TEST(Core_EW_AddSub, saturation_s64_u64)
+{
+    {
+        const int64_t mx = INT64_MAX, mn = INT64_MIN;
+        const int64_t a[]    = { mx, mn, mx, mn, 0,  -1,     mx,     mx, mn, 12345,  mx, mn, -12345, 0 };
+        const int64_t b[]    = { 1,  -1, mx, mn, mn, mx,     -1,     mn, mx, -54321, 0,  0,  0,      0 };
+        const int64_t rsum[] = { mx, mn, mx, mn, mn, mx - 1, mx - 1, -1, -1, -41976, mx, mn, -12345, 0 };
+        const int64_t rdif[] = { mx - 1, mn + 1, 0, 0, mx, mn, mx, mx, mn, 66666, mx, mn, -12345, 0 };
+        Mat A(1, 14, CV_64S, (void*)a), B(1, 14, CV_64S, (void*)b), sum, dif;
+        cv::add(A, B, sum);
+        cv::subtract(A, B, dif);
+        for (int i = 0; i < 14; i++)
+        {
+            EXPECT_EQ(rsum[i], sum.at<int64_t>(i)) << "add s64 case " << i;
+            EXPECT_EQ(rdif[i], dif.at<int64_t>(i)) << "sub s64 case " << i;
+        }
+    }
+    {
+        const uint64_t mx = UINT64_MAX, half = 1ULL << 63;
+        const uint64_t a[]    = { mx, 0, mx, 5,  0, 100, half };
+        const uint64_t b[]    = { 1,  1, mx, 5,  0, 7,   half };
+        const uint64_t rsum[] = { mx, 1, mx, 10, 0, 107, mx };
+        const uint64_t rdif[] = { mx - 1, 0, 0, 0, 0, 93, 0 };
+        Mat A(1, 7, CV_64U, (void*)a), B(1, 7, CV_64U, (void*)b), sum, dif;
+        cv::add(A, B, sum);
+        cv::subtract(A, B, dif);
+        for (int i = 0; i < 7; i++)
+        {
+            EXPECT_EQ(rsum[i], sum.at<uint64_t>(i)) << "add u64 case " << i;
+            EXPECT_EQ(rdif[i], dif.at<uint64_t>(i)) << "sub u64 case " << i;
+        }
+    }
+}
+
+// A 64-bit integer array mixed with a narrower integer one is added and subtracted in 64-bit integers,
+// not through double, so values above 2^53 keep their low bits and saturate at the 64-bit limits.
+TEST(Core_EW_AddSub, mixed_depth_s64_u64_exact)
+{
+    const int64_t big = 3074457345618258602LL, mx = INT64_MAX, mn = INT64_MIN;
+    const int64_t a[]    = { big,     -big,     big + 1, mx,     mn,     mx,     mn };
+    const int32_t b[]    = { 5,       -7,       1,       1,      -1,     -1,     1 };
+    const int64_t rsum[] = { big + 5, -big - 7, big + 2, mx,     mn,     mx - 1, mn + 1 };
+    const int64_t rdif[] = { big - 5, -big + 7, big,     mx - 1, mn + 1, mx,     mn };
+    Mat A(1, 7, CV_64S, (void*)a), B32(1, 7, CV_32S, (void*)b);
+    for (int bdepth : { CV_32S, CV_16S, CV_8S })
+    {
+        Mat B; B32.convertTo(B, bdepth);
+        for (int dtype : { -1, (int)CV_64S })
+        {
+            Mat sum, dif;
+            cv::add(A, B, sum, noArray(), dtype);
+            cv::subtract(A, B, dif, noArray(), dtype);
+            ASSERT_EQ(CV_64S, sum.type());
+            ASSERT_EQ(CV_64S, dif.type());
+            for (int i = 0; i < 7; i++)
+            {
+                EXPECT_EQ(rsum[i], sum.at<int64_t>(i)) << "add s64 + depth " << bdepth << " dtype " << dtype << " case " << i;
+                EXPECT_EQ(rdif[i], dif.at<int64_t>(i)) << "sub s64 - depth " << bdepth << " dtype " << dtype << " case " << i;
+            }
+        }
+    }
+    {
+        // CV_32U fits in CV_64S, so the mixed-sign pair is exact too
+        const uint32_t ub[] = { 5, 4000000000u };
+        Mat As(1, 2, CV_64S, (void*)a), Bu(1, 2, CV_32U, (void*)ub), sum;
+        cv::add(As, Bu, sum, noArray(), CV_64S);
+        EXPECT_EQ(big + 5, sum.at<int64_t>(0));
+        EXPECT_EQ(-big + 4000000000LL, sum.at<int64_t>(1));
+    }
+    {
+        // CV_Bool is an integer depth too; the results saturate at the 64-bit limits
+        const bool one[] = { true, true, true, true };
+        const int64_t sa[]   = { big,     -big,     mx,     mn };
+        const int64_t ssum[] = { big + 1, -big + 1, mx,     mn + 1 };
+        const int64_t sdif[] = { big - 1, -big - 1, mx - 1, mn };
+        const uint64_t ubig = 12297829382473034410ULL, umx = UINT64_MAX;
+        const uint64_t ua[]   = { ubig,     ubig + 1, umx,     0 };
+        const uint64_t usum[] = { ubig + 1, ubig + 2, umx,     1 };
+        const uint64_t udif[] = { ubig - 1, ubig,     umx - 1, 0 };
+        Mat M(1, 4, CV_Bool, (void*)one), As(1, 4, CV_64S, (void*)sa), Au(1, 4, CV_64U, (void*)ua);
+        Mat sum, dif, usum_, udif_;
+        cv::add(As, M, sum, noArray(), CV_64S);
+        cv::subtract(As, M, dif, noArray(), CV_64S);
+        cv::add(Au, M, usum_, noArray(), CV_64U);
+        cv::subtract(Au, M, udif_, noArray(), CV_64U);
+        for (int i = 0; i < 4; i++)
+        {
+            EXPECT_EQ(ssum[i], sum.at<int64_t>(i)) << "add s64 + bool case " << i;
+            EXPECT_EQ(sdif[i], dif.at<int64_t>(i)) << "sub s64 - bool case " << i;
+            EXPECT_EQ(usum[i], usum_.at<uint64_t>(i)) << "add u64 + bool case " << i;
+            EXPECT_EQ(udif[i], udif_.at<uint64_t>(i)) << "sub u64 - bool case " << i;
+        }
+    }
+    {
+        const uint64_t ubig = 12297829382473034410ULL, umx = UINT64_MAX;
+        const uint64_t ua[]   = { ubig,     umx,     ubig };
+        const uint32_t ub[]   = { 5,        1,       4000000000u };
+        const uint64_t usum[] = { ubig + 5, umx,     ubig + 4000000000ULL };
+        const uint64_t udif[] = { ubig - 5, umx - 1, ubig - 4000000000ULL };
+        Mat Au(1, 3, CV_64U, (void*)ua), Bu(1, 3, CV_32U, (void*)ub), sum, dif;
+        cv::add(Au, Bu, sum, noArray(), CV_64U);
+        cv::subtract(Au, Bu, dif, noArray(), CV_64U);
+        for (int i = 0; i < 3; i++)
+        {
+            EXPECT_EQ(usum[i], sum.at<uint64_t>(i)) << "add u64 + u32 case " << i;
+            EXPECT_EQ(udif[i], dif.at<uint64_t>(i)) << "sub u64 - u32 case " << i;
+        }
+    }
+}
+
+TEST(Core_EW_Compile, hal_exp_log_runtime_fallback)
+{
+    struct IPPStateGuard
+    {
+        bool prev;
+        IPPStateGuard() : prev(cv::ipp::useIPP()) {}
+        ~IPPStateGuard() { cv::ipp::setUseIPP(prev); }
+    } guard;
+
+    const TOp ops[] = { OP_EXP, OP_LOG };
+    const int depths[] = { CV_32F, CV_64F };
+    const bool ippSeq[] = { true, false, true };
+
+    for (int oi = 0; oi < 2; ++oi)
+    {
+        const TOp op = ops[oi];
+        for (int di = 0; di < 2; ++di)
+        {
+            const int depth = depths[di];
+            const double tol = (depth == CV_32F) ? 1e-4 : 1e-11;
+
+            // Compile expressions once with IPP enabled, then execute across runtime IPP toggles.
+            cv::ipp::setUseIPP(true);
+
+            TExpr exprMat;
+            int ia = exprMat.addInput(depth);
+            int io = exprMat.addOutput(depth);
+            exprMat.addInsn(op, ia, 0, 0, io);
+            exprMat.compile();
+
+            TExpr exprConst;
+            int ic = exprConst.addConst(depth, Scalar(2.25), 1);
+            int isrc = exprConst.addInput(depth); // shape driver (s0x==0 on ic row kernel)
+            int it = exprConst.addTemp(depth);
+            int ico = exprConst.addOutput(depth);
+            exprConst.addInsn(op, ic, 0, 0, it);
+            exprConst.addInsn(OP_ADD, it, isrc, 0, ico);
+            exprConst.compile();
+
+            Mat src(7, 13, depth);
+            theRNG().fill(src, RNG::UNIFORM, 0.5, 3.0);
+            Mat driver(7, 13, depth, Scalar::all(0.0));
+
+            const double cval = (op == OP_EXP) ? std::exp(2.25) : std::log(2.25);
+
+            for (int pi = 0; pi < 3; ++pi)
+            {
+                cv::ipp::setUseIPP(ippSeq[pi]);
+
+                Mat outMat(src.size(), depth, Scalar::all(-12345.0));
+                exprMat.exec(&src, &outMat);
+
+                Mat outConst(driver.size(), depth, Scalar::all(-12345.0));
+                exprConst.exec(&driver, &outConst);
+
+                for (int r = 0; r < src.rows; ++r)
+                {
+                    for (int c = 0; c < src.cols; ++c)
+                    {
+                        const double s = (depth == CV_32F) ? (double)src.at<float>(r, c) : src.at<double>(r, c);
+                        const double d = (depth == CV_32F) ? (double)outMat.at<float>(r, c) : outMat.at<double>(r, c);
+                        const double dc = (depth == CV_32F) ? (double)outConst.at<float>(r, c) : outConst.at<double>(r, c);
+                        const double ref = (op == OP_EXP) ? std::exp(s) : std::log(s);
+                        EXPECT_LE(std::fabs(d - ref), tol * std::max(1.0, std::fabs(ref)));
+                        EXPECT_LE(std::fabs(dc - cval), tol * std::max(1.0, std::fabs(cval)));
+                    }
+                }
+            }
+        }
     }
 }
 

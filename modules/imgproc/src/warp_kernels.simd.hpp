@@ -4,6 +4,9 @@
 
 #include <numeric>
 #include "precomp.hpp"
+#if CV_AVX512_SKX
+#define CV__SIMD_FORCE_WIDTH 256
+#endif
 #include "warp_common.hpp"
 #include "opencv2/core/hal/intrin.hpp"
 
@@ -66,7 +69,7 @@
     dst_x1 = v_add(dst_x1, delta); \
     CV_WARP_VECTOR_COMPUTE_MAPPED_COORD(INTER, CN)
 
-#define CV_WARPPERSPECTIVE_VECTOR_COMPUTE_MAPPED_COORD2(INTER, CN) \
+#define CV_WARPPERSPECTIVE_VECTOR_COMPUTE_SRC_COORD() \
     v_float32 src_x0 = v_fma(M0, dst_x0, M_x), \
               src_y0 = v_fma(M3, dst_x0, M_y), \
               src_w0 = v_fma(M6, dst_x0, M_w), \
@@ -78,13 +81,16 @@
     src_x1 = v_div(src_x1, src_w1); \
     src_y1 = v_div(src_y1, src_w1); \
     dst_x0 = v_add(dst_x0, delta); \
-    dst_x1 = v_add(dst_x1, delta); \
+    dst_x1 = v_add(dst_x1, delta);
+
+#define CV_WARPPERSPECTIVE_VECTOR_COMPUTE_MAPPED_COORD2(INTER, CN) \
+    CV_WARPPERSPECTIVE_VECTOR_COMPUTE_SRC_COORD() \
     CV_WARP_VECTOR_COMPUTE_MAPPED_COORD(INTER, CN)
 
 #define CV_REMAP_VECTOR_COMPUTE_MAPPED_COORD2(INTER, CN) \
     v_float32 src_x0, src_y0, \
               src_x1, src_y1; \
-    if (map1 == map2) { \
+    if (interleaved) { \
         v_load_deinterleave(sx_data + 2*x, src_x0, src_y0); \
         v_load_deinterleave(sy_data + 2*(x+vlanes_32), src_x1, src_y1); \
     } else { \
@@ -162,6 +168,10 @@ void warpPerspectiveNearestInvoker_32FC3(const float *src_data, size_t src_step,
 void warpPerspectiveNearestInvoker_32FC4(const float *src_data, size_t src_step, int src_rows, int src_cols,
                                          float *dst_data, size_t dst_step, int dst_rows, int dst_cols,
                                          const double M[9], int border_type, const double border_value[4]);
+// Any depth and channel count. border_pixel holds pixel_size bytes in the source type.
+void warpPerspectiveNearestInvoker_generic(const uint8_t *src_data, size_t src_step, int src_rows, int src_cols,
+                                           uint8_t *dst_data, size_t dst_step, int dst_rows, int dst_cols,
+                                           const double M[9], int border_type, const uint8_t *border_pixel, size_t pixel_size);
 void remapNearestInvoker_8UC1(const uint8_t *src_data, size_t src_step, int src_rows, int src_cols,
                               uint8_t *dst_data, size_t dst_step, int dst_rows, int dst_cols,
                               int border_type, const double border_value[4],
@@ -336,23 +346,37 @@ static inline int borderInterpolate_fast( int p, int len, int borderType )
         p = p < 0 ? 0 : len - 1;
     else if( borderType == BORDER_REFLECT || borderType == BORDER_REFLECT_101 )
     {
-        int delta = borderType == BORDER_REFLECT_101;
-        do
-        {
-            if( p < 0 )
-                p = -p - 1 + delta;
-            else
-                p = len - 1 - (p - len) - delta;
-        }
-        while( (unsigned)p >= (unsigned)len );
+        const int delta = borderType == BORDER_REFLECT_101;
+        if( len == 1 )
+            return 0;
+
+        const int64_t len64 = len;
+        const int64_t p64 = p;
+        // Fast path: single reflection without division for small deviations.
+        if( -len64 + delta <= p64 && p64 < 2 * len64 - delta )
+            return (int)(p64 < 0 ? -p64 - 1 + delta : 2 * len64 - 1 - delta - p64);
+        // Bounded fallback: O(1) modulo for large |p|
+        const int64_t period = 2 * (len64 - delta);
+        int64_t r64 = p64 % period;
+        if( r64 < 0 )
+            r64 += period;
+        if( r64 >= len64 )
+            r64 = period - r64 - 1 + delta;
+        p = (int)r64;
     }
     else if( borderType == BORDER_WRAP )
     {
-        if( p < 0 )
-            p -= ((p-len+1)/len)*len;
-        if( p >= len )
-            p %= len;
+        if( p < 0 || p >= len )
+        {
+            int64_t p64 = p;
+            p64 %= (int64_t)len;
+            if( p64 < 0 )
+                p64 += len;
+            p = (int)p64;
+        }
     }
+    else
+        CV_Error( cv::Error::StsBadArg, "Unknown/unsupported border type" );
     return p;
 }
 } // anonymous
@@ -2069,6 +2093,7 @@ void remapNearestInvoker_8UC1(const uint8_t *src_data, size_t src_step, int src_
         int srccols = src_cols, srcrows = src_rows;
         int dstcols = dst_cols;
         bool relative = is_relative;
+        const bool interleaved = map2_data == nullptr;
 
         uint8_t bval[] = {
             saturate_cast<uint8_t>(border_value[0]),
@@ -2135,7 +2160,7 @@ void remapNearestInvoker_8UC1(const uint8_t *src_data, size_t src_step, int src_
 
             for (; x < dstcols; x++) {
                 float sx, sy;
-                if (map1 == map2) {
+                if (interleaved) {
                     sx = sx_data[2*x];
                     sy = sy_data[2*x+1];
                 } else {
@@ -2173,6 +2198,7 @@ void remapNearestInvoker_8UC3(const uint8_t *src_data, size_t src_step, int src_
         int srccols = src_cols, srcrows = src_rows;
         int dstcols = dst_cols;
         bool relative = is_relative;
+        const bool interleaved = map2_data == nullptr;
 
         uint8_t bval[] = {
             saturate_cast<uint8_t>(border_value[0]),
@@ -2243,7 +2269,7 @@ void remapNearestInvoker_8UC3(const uint8_t *src_data, size_t src_step, int src_
 
             for (; x < dstcols; x++) {
                 float sx, sy;
-                if (map1 == map2) {
+                if (interleaved) {
                     sx = sx_data[2*x];
                     sy = sy_data[2*x+1];
                 } else {
@@ -2281,6 +2307,7 @@ void remapNearestInvoker_8UC4(const uint8_t *src_data, size_t src_step, int src_
         int srccols = src_cols, srcrows = src_rows;
         int dstcols = dst_cols;
         bool relative = is_relative;
+        const bool interleaved = map2_data == nullptr;
 
         uint8_t bval[] = {
             saturate_cast<uint8_t>(border_value[0]),
@@ -2359,7 +2386,7 @@ void remapNearestInvoker_8UC4(const uint8_t *src_data, size_t src_step, int src_
 
             for (; x < dstcols; x++) {
                 float sx, sy;
-                if (map1 == map2) {
+                if (interleaved) {
                     sx = sx_data[2*x];
                     sy = sy_data[2*x+1];
                 } else {
@@ -2397,6 +2424,7 @@ void remapNearestInvoker_16UC1(const uint16_t *src_data, size_t src_step, int sr
         int srccols = src_cols, srcrows = src_rows;
         int dstcols = dst_cols;
         bool relative = is_relative;
+        const bool interleaved = map2_data == nullptr;
 
         uint16_t bval[] = {
             saturate_cast<uint16_t>(border_value[0]),
@@ -2463,7 +2491,7 @@ void remapNearestInvoker_16UC1(const uint16_t *src_data, size_t src_step, int sr
 
             for (; x < dstcols; x++) {
                 float sx, sy;
-                if (map1 == map2) {
+                if (interleaved) {
                     sx = sx_data[2*x];
                     sy = sy_data[2*x+1];
                 } else {
@@ -2501,6 +2529,7 @@ void remapNearestInvoker_16UC3(const uint16_t *src_data, size_t src_step, int sr
         int srccols = src_cols, srcrows = src_rows;
         int dstcols = dst_cols;
         bool relative = is_relative;
+        const bool interleaved = map2_data == nullptr;
 
         uint16_t bval[] = {
             saturate_cast<uint16_t>(border_value[0]),
@@ -2571,7 +2600,7 @@ void remapNearestInvoker_16UC3(const uint16_t *src_data, size_t src_step, int sr
 
             for (; x < dstcols; x++) {
                 float sx, sy;
-                if (map1 == map2) {
+                if (interleaved) {
                     sx = sx_data[2*x];
                     sy = sy_data[2*x+1];
                 } else {
@@ -2609,6 +2638,7 @@ void remapNearestInvoker_16UC4(const uint16_t *src_data, size_t src_step, int sr
         int srccols = src_cols, srcrows = src_rows;
         int dstcols = dst_cols;
         bool relative = is_relative;
+        const bool interleaved = map2_data == nullptr;
 
         uint16_t bval[] = {
             saturate_cast<uint16_t>(border_value[0]),
@@ -2687,7 +2717,7 @@ void remapNearestInvoker_16UC4(const uint16_t *src_data, size_t src_step, int sr
 
             for (; x < dstcols; x++) {
                 float sx, sy;
-                if (map1 == map2) {
+                if (interleaved) {
                     sx = sx_data[2*x];
                     sy = sy_data[2*x+1];
                 } else {
@@ -2725,6 +2755,7 @@ void remapNearestInvoker_32FC1(const float *src_data, size_t src_step, int src_r
         int srccols = src_cols, srcrows = src_rows;
         int dstcols = dst_cols;
         bool relative = is_relative;
+        const bool interleaved = map2_data == nullptr;
 
         float bval[] = {
             saturate_cast<float>(border_value[0]),
@@ -2792,7 +2823,7 @@ void remapNearestInvoker_32FC1(const float *src_data, size_t src_step, int src_r
 
             for (; x < dstcols; x++) {
                 float sx, sy;
-                if (map1 == map2) {
+                if (interleaved) {
                     sx = sx_data[2*x];
                     sy = sy_data[2*x+1];
                 } else {
@@ -2830,6 +2861,7 @@ void remapNearestInvoker_32FC3(const float *src_data, size_t src_step, int src_r
         int srccols = src_cols, srcrows = src_rows;
         int dstcols = dst_cols;
         bool relative = is_relative;
+        const bool interleaved = map2_data == nullptr;
 
         float bval[] = {
             saturate_cast<float>(border_value[0]),
@@ -2903,7 +2935,7 @@ void remapNearestInvoker_32FC3(const float *src_data, size_t src_step, int src_r
 
             for (; x < dstcols; x++) {
                 float sx, sy;
-                if (map1 == map2) {
+                if (interleaved) {
                     sx = sx_data[2*x];
                     sy = sy_data[2*x+1];
                 } else {
@@ -2941,6 +2973,7 @@ void remapNearestInvoker_32FC4(const float *src_data, size_t src_step, int src_r
         int srccols = src_cols, srcrows = src_rows;
         int dstcols = dst_cols;
         bool relative = is_relative;
+        const bool interleaved = map2_data == nullptr;
 
         float bval[] = {
             saturate_cast<float>(border_value[0]),
@@ -3023,7 +3056,7 @@ void remapNearestInvoker_32FC4(const float *src_data, size_t src_step, int src_r
 
             for (; x < dstcols; x++) {
                 float sx, sy;
-                if (map1 == map2) {
+                if (interleaved) {
                     sx = sx_data[2*x];
                     sy = sy_data[2*x+1];
                 } else {
@@ -5564,6 +5597,7 @@ void remapLinearInvoker_8UC1(const uint8_t *src_data, size_t src_step, int src_r
         int srccols = src_cols, srcrows = src_rows;
         int dstcols = dst_cols;
         bool relative = is_relative;
+        const bool interleaved = map2_data == nullptr;
 
         uint8_t bval[] = {
             saturate_cast<uint8_t>(border_value[0]),
@@ -5649,7 +5683,7 @@ void remapLinearInvoker_8UC1(const uint8_t *src_data, size_t src_step, int src_r
 
             for (; x < dstcols; x++) {
                 float sx, sy;
-                if (map1 == map2) {
+                if (interleaved) {
                     sx = sx_data[2*x];
                     sy = sy_data[2*x+1];
                 } else {
@@ -5690,6 +5724,7 @@ void remapLinearInvoker_8UC3(const uint8_t *src_data, size_t src_step, int src_r
         int srccols = src_cols, srcrows = src_rows;
         int dstcols = dst_cols;
         bool relative = is_relative;
+        const bool interleaved = map2_data == nullptr;
 
         uint8_t bval[] = {
             saturate_cast<uint8_t>(border_value[0]),
@@ -5785,7 +5820,7 @@ void remapLinearInvoker_8UC3(const uint8_t *src_data, size_t src_step, int src_r
 
             for (; x < dstcols; x++) {
                 float sx, sy;
-                if (map1 == map2) {
+                if (interleaved) {
                     sx = sx_data[2*x];
                     sy = sy_data[2*x+1];
                 } else {
@@ -5826,6 +5861,7 @@ void remapLinearInvoker_8UC4(const uint8_t *src_data, size_t src_step, int src_r
         int srccols = src_cols, srcrows = src_rows;
         int dstcols = dst_cols;
         bool relative = is_relative;
+        const bool interleaved = map2_data == nullptr;
 
         uint8_t bval[] = {
             saturate_cast<uint8_t>(border_value[0]),
@@ -5913,7 +5949,7 @@ void remapLinearInvoker_8UC4(const uint8_t *src_data, size_t src_step, int src_r
 
             for (; x < dstcols; x++) {
                 float sx, sy;
-                if (map1 == map2) {
+                if (interleaved) {
                     sx = sx_data[2*x];
                     sy = sy_data[2*x+1];
                 } else {
@@ -5954,6 +5990,7 @@ void remapLinearInvoker_16UC1(const uint16_t *src_data, size_t src_step, int src
         int srccols = src_cols, srcrows = src_rows;
         int dstcols = dst_cols;
         bool relative = is_relative;
+        const bool interleaved = map2_data == nullptr;
 
         uint16_t bval[] = {
             saturate_cast<uint16_t>(border_value[0]),
@@ -6022,7 +6059,7 @@ void remapLinearInvoker_16UC1(const uint16_t *src_data, size_t src_step, int src
 
             for (; x < dstcols; x++) {
                 float sx, sy;
-                if (map1 == map2) {
+                if (interleaved) {
                     sx = sx_data[2*x];
                     sy = sy_data[2*x+1];
                 } else {
@@ -6063,6 +6100,7 @@ void remapLinearInvoker_16UC3(const uint16_t *src_data, size_t src_step, int src
         int srccols = src_cols, srcrows = src_rows;
         int dstcols = dst_cols;
         bool relative = is_relative;
+        const bool interleaved = map2_data == nullptr;
 
         uint16_t bval[] = {
             saturate_cast<uint16_t>(border_value[0]),
@@ -6135,7 +6173,7 @@ void remapLinearInvoker_16UC3(const uint16_t *src_data, size_t src_step, int src
 
             for (; x < dstcols; x++) {
                 float sx, sy;
-                if (map1 == map2) {
+                if (interleaved) {
                     sx = sx_data[2*x];
                     sy = sy_data[2*x+1];
                 } else {
@@ -6176,6 +6214,7 @@ void remapLinearInvoker_16UC4(const uint16_t *src_data, size_t src_step, int src
         int srccols = src_cols, srcrows = src_rows;
         int dstcols = dst_cols;
         bool relative = is_relative;
+        const bool interleaved = map2_data == nullptr;
 
         uint16_t bval[] = {
             saturate_cast<uint16_t>(border_value[0]),
@@ -6261,7 +6300,7 @@ void remapLinearInvoker_16UC4(const uint16_t *src_data, size_t src_step, int src
 
             for (; x < dstcols; x++) {
                 float sx, sy;
-                if (map1 == map2) {
+                if (interleaved) {
                     sx = sx_data[2*x];
                     sy = sy_data[2*x+1];
                 } else {
@@ -6302,6 +6341,7 @@ void remapLinearInvoker_32FC1(const float *src_data, size_t src_step, int src_ro
         int srccols = src_cols, srcrows = src_rows;
         int dstcols = dst_cols;
         bool relative = is_relative;
+        const bool interleaved = map2_data == nullptr;
 
         float bval[] = {
             saturate_cast<float>(border_value[0]),
@@ -6370,7 +6410,7 @@ void remapLinearInvoker_32FC1(const float *src_data, size_t src_step, int src_ro
 
             for (; x < dstcols; x++) {
                 float sx, sy;
-                if (map1 == map2) {
+                if (interleaved) {
                     sx = sx_data[2*x];
                     sy = sy_data[2*x+1];
                 } else {
@@ -6411,6 +6451,7 @@ void remapLinearInvoker_32FC3(const float *src_data, size_t src_step, int src_ro
         int srccols = src_cols, srcrows = src_rows;
         int dstcols = dst_cols;
         bool relative = is_relative;
+        const bool interleaved = map2_data == nullptr;
 
         float bval[] = {
             saturate_cast<float>(border_value[0]),
@@ -6485,7 +6526,7 @@ void remapLinearInvoker_32FC3(const float *src_data, size_t src_step, int src_ro
 
             for (; x < dstcols; x++) {
                 float sx, sy;
-                if (map1 == map2) {
+                if (interleaved) {
                     sx = sx_data[2*x];
                     sy = sy_data[2*x+1];
                 } else {
@@ -6526,6 +6567,7 @@ void remapLinearInvoker_32FC4(const float *src_data, size_t src_step, int src_ro
         int srccols = src_cols, srcrows = src_rows;
         int dstcols = dst_cols;
         bool relative = is_relative;
+        const bool interleaved = map2_data == nullptr;
 
         float bval[] = {
             saturate_cast<float>(border_value[0]),
@@ -6614,7 +6656,7 @@ void remapLinearInvoker_32FC4(const float *src_data, size_t src_step, int src_ro
 
             for (; x < dstcols; x++) {
                 float sx, sy;
-                if (map1 == map2) {
+                if (interleaved) {
                     sx = sx_data[2*x];
                     sy = sy_data[2*x+1];
                 } else {
@@ -6656,6 +6698,7 @@ void remapLinearApproxInvoker_8UC1(const uint8_t *src_data, size_t src_step, int
         int srccols = src_cols, srcrows = src_rows;
         int dstcols = dst_cols;
         bool relative = is_relative;
+        const bool interleaved = map2_data == nullptr;
         uint8_t bval[] = {
             saturate_cast<uint8_t>(border_value[0]),
             saturate_cast<uint8_t>(border_value[1]),
@@ -6721,7 +6764,7 @@ void remapLinearApproxInvoker_8UC1(const uint8_t *src_data, size_t src_step, int
 
             for (; x < dstcols; x++) {
                 float sx, sy;
-                if (map1 == map2) {
+                if (interleaved) {
                     sx = sx_data[2*x];
                     sy = sy_data[2*x+1];
                 } else {
@@ -6768,6 +6811,7 @@ void remapLinearApproxInvoker_8UC3(const uint8_t *src_data, size_t src_step, int
         int srccols = src_cols, srcrows = src_rows;
         int dstcols = dst_cols;
         bool relative = is_relative;
+        const bool interleaved = map2_data == nullptr;
         uint8_t bval[] = {
             saturate_cast<uint8_t>(border_value[0]),
             saturate_cast<uint8_t>(border_value[1]),
@@ -6841,7 +6885,7 @@ void remapLinearApproxInvoker_8UC3(const uint8_t *src_data, size_t src_step, int
 
             for (; x < dstcols; x++) {
                 float sx, sy;
-                if (map1 == map2) {
+                if (interleaved) {
                     sx = sx_data[2*x];
                     sy = sy_data[2*x+1];
                 } else {
@@ -6888,6 +6932,7 @@ void remapLinearApproxInvoker_8UC4(const uint8_t *src_data, size_t src_step, int
         int srccols = src_cols, srcrows = src_rows;
         int dstcols = dst_cols;
         bool relative = is_relative;
+        const bool interleaved = map2_data == nullptr;
         uint8_t bval[] = {
             saturate_cast<uint8_t>(border_value[0]),
             saturate_cast<uint8_t>(border_value[1]),
@@ -6965,7 +7010,7 @@ void remapLinearApproxInvoker_8UC4(const uint8_t *src_data, size_t src_step, int
 
             for (; x < dstcols; x++) {
                 float sx, sy;
-                if (map1 == map2) {
+                if (interleaved) {
                     sx = sx_data[2*x];
                     sy = sy_data[2*x+1];
                 } else {
@@ -7012,7 +7057,7 @@ bicubicWeights(float alpha, float A, float& w0, float& w1, float& w2, float& w3)
 static CV_ALWAYS_INLINE int
 bicubicCoeffs(float xs0, float ys0,
               size_t srcstep, Size size, int bpp, float A,
-              int bordertype, int& tl_x, int& tl_y, int& tl_ofs,
+              int bordertype, int& tl_x, int& tl_y, ptrdiff_t& tl_ofs,
               float& wx0, float& wx1, float& wx2, float& wx3,
               float& wy0, float& wy1, float& wy2, float& wy3)
 {
@@ -7046,7 +7091,7 @@ bicubicCoeffs(float xs0, float ys0,
 
     tl_x = ix0;
     tl_y = iy0;
-    tl_ofs = iy0*(int)srcstep + ix0*bpp;
+    tl_ofs = all_inliers ? (ptrdiff_t)iy0*(ptrdiff_t)srcstep + (ptrdiff_t)ix0*bpp : 0;
 
     bicubicWeights(alpha, A, wx0, wx1, wx2, wx3);
     bicubicWeights(beta, A, wy0, wy1, wy2, wy3);
@@ -7055,6 +7100,7 @@ bicubicCoeffs(float xs0, float ys0,
 }
 
 template<typename _Tp, typename _Fp>
+CV_DISABLE_UBSAN
 static void bicubicFetchPixels(const _Tp* src, size_t srcstep, Size size, int cn,
                                const int32_t* tl_x, const int32_t* tl_y,
                                int32_t* goodx, int row, _Fp* pixbuf, int len,
@@ -7170,67 +7216,67 @@ static void bicubicFetchPixels(const _Tp* src, size_t srcstep, Size size, int cn
 #undef BICUBIC_PROCESS_INLIERS_C1_SCALAR
 #define BICUBIC_PROCESS_INLIERS_C1_SCALAR(row) \
     srcrow = (const chtype*)((const uint8_t*)src + row*srcstep + tl_ofs); \
-    V0 = float(srcrow[0]); \
-    V1 = float(srcrow[1]); \
-    V2 = float(srcrow[2]); \
-    V3 = float(srcrow[3]); \
+    V0 = acctype(srcrow[0]); \
+    V1 = acctype(srcrow[1]); \
+    V2 = acctype(srcrow[2]); \
+    V3 = acctype(srcrow[3]); \
     BICUBIC_UPDATE_ACC(acc_r, V0, V1, V2, V3, wy##row)
 
 #undef BICUBIC_PROCESS_INLIERS_C2_SCALAR
 #define BICUBIC_PROCESS_INLIERS_C2_SCALAR(row) \
     srcrow = (const chtype*)((const uint8_t*)src + row*srcstep + tl_ofs); \
-    V0 = float(srcrow[0]); \
-    V1 = float(srcrow[2]); \
-    V2 = float(srcrow[4]); \
-    V3 = float(srcrow[6]); \
+    V0 = acctype(srcrow[0]); \
+    V1 = acctype(srcrow[2]); \
+    V2 = acctype(srcrow[4]); \
+    V3 = acctype(srcrow[6]); \
     BICUBIC_UPDATE_ACC(acc_r, V0, V1, V2, V3, wy##row); \
-    V0 = float(srcrow[1]); \
-    V1 = float(srcrow[3]); \
-    V2 = float(srcrow[5]); \
-    V3 = float(srcrow[7]); \
+    V0 = acctype(srcrow[1]); \
+    V1 = acctype(srcrow[3]); \
+    V2 = acctype(srcrow[5]); \
+    V3 = acctype(srcrow[7]); \
     BICUBIC_UPDATE_ACC(acc_g, V0, V1, V2, V3, wy##row)
 
 #undef BICUBIC_PROCESS_INLIERS_C3_SCALAR
 #define BICUBIC_PROCESS_INLIERS_C3_SCALAR(row) \
     srcrow = (const chtype*)((const uint8_t*)src + row*srcstep + tl_ofs); \
-    V0 = float(srcrow[0]); \
-    V1 = float(srcrow[3]); \
-    V2 = float(srcrow[6]); \
-    V3 = float(srcrow[9]); \
+    V0 = acctype(srcrow[0]); \
+    V1 = acctype(srcrow[3]); \
+    V2 = acctype(srcrow[6]); \
+    V3 = acctype(srcrow[9]); \
     BICUBIC_UPDATE_ACC(acc_r, V0, V1, V2, V3, wy##row); \
-    V0 = float(srcrow[1]); \
-    V1 = float(srcrow[4]); \
-    V2 = float(srcrow[7]); \
-    V3 = float(srcrow[10]); \
+    V0 = acctype(srcrow[1]); \
+    V1 = acctype(srcrow[4]); \
+    V2 = acctype(srcrow[7]); \
+    V3 = acctype(srcrow[10]); \
     BICUBIC_UPDATE_ACC(acc_g, V0, V1, V2, V3, wy##row); \
-    V0 = float(srcrow[2]); \
-    V1 = float(srcrow[5]); \
-    V2 = float(srcrow[8]); \
-    V3 = float(srcrow[11]); \
+    V0 = acctype(srcrow[2]); \
+    V1 = acctype(srcrow[5]); \
+    V2 = acctype(srcrow[8]); \
+    V3 = acctype(srcrow[11]); \
     BICUBIC_UPDATE_ACC(acc_b, V0, V1, V2, V3, wy##row)
 
 #undef BICUBIC_PROCESS_INLIERS_C4_SCALAR
 #define BICUBIC_PROCESS_INLIERS_C4_SCALAR(row) \
     srcrow = (const chtype*)((const uint8_t*)src + row*srcstep + tl_ofs); \
-    V0 = float(srcrow[0]); \
-    V1 = float(srcrow[4]); \
-    V2 = float(srcrow[8]); \
-    V3 = float(srcrow[12]); \
+    V0 = acctype(srcrow[0]); \
+    V1 = acctype(srcrow[4]); \
+    V2 = acctype(srcrow[8]); \
+    V3 = acctype(srcrow[12]); \
     BICUBIC_UPDATE_ACC(acc_r, V0, V1, V2, V3, wy##row); \
-    V0 = float(srcrow[1]); \
-    V1 = float(srcrow[5]); \
-    V2 = float(srcrow[9]); \
-    V3 = float(srcrow[13]); \
+    V0 = acctype(srcrow[1]); \
+    V1 = acctype(srcrow[5]); \
+    V2 = acctype(srcrow[9]); \
+    V3 = acctype(srcrow[13]); \
     BICUBIC_UPDATE_ACC(acc_g, V0, V1, V2, V3, wy##row); \
-    V0 = float(srcrow[2]); \
-    V1 = float(srcrow[6]); \
-    V2 = float(srcrow[10]); \
-    V3 = float(srcrow[14]); \
+    V0 = acctype(srcrow[2]); \
+    V1 = acctype(srcrow[6]); \
+    V2 = acctype(srcrow[10]); \
+    V3 = acctype(srcrow[14]); \
     BICUBIC_UPDATE_ACC(acc_b, V0, V1, V2, V3, wy##row); \
-    V0 = float(srcrow[3]); \
-    V1 = float(srcrow[7]); \
-    V2 = float(srcrow[11]); \
-    V3 = float(srcrow[15]); \
+    V0 = acctype(srcrow[3]); \
+    V1 = acctype(srcrow[7]); \
+    V2 = acctype(srcrow[11]); \
+    V3 = acctype(srcrow[15]); \
     BICUBIC_UPDATE_ACC(acc_a, V0, V1, V2, V3, wy##row)
 
 template<typename chtype, int NCHANNELS>
@@ -7242,15 +7288,17 @@ static void bicubicRef(const float* srcx, const float* srcy, int len,
     float A = params ? *params : defaultA;
 
     constexpr int BPP = int(NCHANNELS*sizeof(dst[0]));
-    using buftype = std::conditional_t<std::is_same_v<chtype, float>, float, int>;
+    using buftype = std::conditional_t<std::is_floating_point_v<chtype>, chtype, int>;
+    using acctype = std::conditional_t<std::is_same_v<chtype, double>, double, float>;
     using pixtype = std::conditional_t<NCHANNELS == 1, chtype, Vec<chtype, NCHANNELS>>;
 
     pixtype bval = borderVal ? *(pixtype*)borderVal : pixtype();
 
     for (int i = 0; i < len; i++, dst += NCHANNELS) {
         buftype pixbuf[NCHANNELS][4];
-        int tl_x, tl_y, tl_ofs, goodx[4];
-        float V0, V1, V2, V3;
+        int tl_x, tl_y, goodx[4];
+        ptrdiff_t tl_ofs;
+        acctype V0, V1, V2, V3;
         float wx0, wx1, wx2, wx3, wy0, wy1, wy2, wy3;
         float xs = srcx[i], ys = srcy[i];
 
@@ -7260,14 +7308,14 @@ static void bicubicRef(const float* srcx, const float* srcy, int len,
         if (code > 0) {
             const chtype* srcrow;
             if constexpr (NCHANNELS == 1) {
-                float acc_r = 0.f;
+                acctype acc_r = 0;
                 BICUBIC_PROCESS_INLIERS_C1_SCALAR(0);
                 BICUBIC_PROCESS_INLIERS_C1_SCALAR(1);
                 BICUBIC_PROCESS_INLIERS_C1_SCALAR(2);
                 BICUBIC_PROCESS_INLIERS_C1_SCALAR(3);
                 dst[0] = saturate_cast<chtype>(acc_r);
             } else if constexpr (NCHANNELS == 2) {
-                float acc_r = 0.f, acc_g = 0.f;
+                acctype acc_r = 0, acc_g = 0;
                 BICUBIC_PROCESS_INLIERS_C2_SCALAR(0);
                 BICUBIC_PROCESS_INLIERS_C2_SCALAR(1);
                 BICUBIC_PROCESS_INLIERS_C2_SCALAR(2);
@@ -7275,7 +7323,7 @@ static void bicubicRef(const float* srcx, const float* srcy, int len,
                 dst[0] = saturate_cast<chtype>(acc_r);
                 dst[1] = saturate_cast<chtype>(acc_g);
             } else if constexpr (NCHANNELS == 3) {
-                float acc_r = 0.f, acc_g = 0.f, acc_b = 0.f;
+                acctype acc_r = 0, acc_g = 0, acc_b = 0;
                 BICUBIC_PROCESS_INLIERS_C3_SCALAR(0);
                 BICUBIC_PROCESS_INLIERS_C3_SCALAR(1);
                 BICUBIC_PROCESS_INLIERS_C3_SCALAR(2);
@@ -7284,7 +7332,7 @@ static void bicubicRef(const float* srcx, const float* srcy, int len,
                 dst[1] = saturate_cast<chtype>(acc_g);
                 dst[2] = saturate_cast<chtype>(acc_b);
             } else if constexpr (NCHANNELS == 4) {
-                float acc_r = 0.f, acc_g = 0.f, acc_b = 0.f, acc_a = 0.f;
+                acctype acc_r = 0, acc_g = 0, acc_b = 0, acc_a = 0;
                 BICUBIC_PROCESS_INLIERS_C4_SCALAR(0);
                 BICUBIC_PROCESS_INLIERS_C4_SCALAR(1);
                 BICUBIC_PROCESS_INLIERS_C4_SCALAR(2);
@@ -7300,7 +7348,7 @@ static void bicubicRef(const float* srcx, const float* srcy, int len,
             }
             continue;
         } else {
-            float acc[NCHANNELS] = {};
+            acctype acc[NCHANNELS] = {};
             float wys[] = {wy0, wy1, wy2, wy3};
             const chtype* defVal = borderType == BORDER_TRANSPARENT ? dst : borderVal;
             for (int row = 0; row < 4; row++) {
@@ -7308,10 +7356,10 @@ static void bicubicRef(const float* srcx, const float* srcy, int len,
                                    goodx, row, &pixbuf[0][0], 1, borderType, defVal);
                 float wy = wys[row];
                 for (int c = 0; c < NCHANNELS; c++) {
-                    V0 = float(pixbuf[c][0]);
-                    V1 = float(pixbuf[c][1]);
-                    V2 = float(pixbuf[c][2]);
-                    V3 = float(pixbuf[c][3]);
+                    V0 = acctype(pixbuf[c][0]);
+                    V1 = acctype(pixbuf[c][1]);
+                    V2 = acctype(pixbuf[c][2]);
+                    V3 = acctype(pixbuf[c][3]);
                     BICUBIC_UPDATE_ACC(acc[c], V0, V1, V2, V3, wy);
                 }
             }
@@ -8070,6 +8118,66 @@ CV_ALWAYS_INLINE v_float32 v_fma(const v_int32& a, const v_float32& b, const v_f
 
 #endif
 
+// x86: fetch the taps of each lane with 32-bit loads (4 bytes each) instead of going through
+// a scalar buffer, which stalls on store-to-load forwarding.
+// AVX-512 builds also take the AVX2 branch: this file sets CV__SIMD_FORCE_WIDTH 256.
+#if !CV_SIMD_FP16 && CV_SSE2 && (CV_SIMD_WIDTH == 16 || (CV_SIMD_WIDTH == 32 && CV_AVX2))
+
+// for each lane j, loads the 4 bytes at srcrow + ofs[j]
+static CV_ALWAYS_INLINE v_uint32 bicubicGather32(const uint8_t* srcrow, const int32_t* ofs)
+{
+#if CV_SIMD_WIDTH == 32
+    return v_reinterpret_as_u32(vx_lut_quads(srcrow, ofs));
+#else
+    // 128-bit v_lut_quads(const uchar*, const int*) is built from single bytes and is ~1.25x slower
+    int v[4];
+    for (int j = 0; j < 4; j++)
+        memcpy(&v[j], srcrow + ofs[j], sizeof(v[j]));
+    return v_uint32(_mm_setr_epi32(v[0], v[1], v[2], v[3]));
+#endif
+}
+
+// byte K of each 32-bit lane, as 32-bit integers
+template<int K>
+static CV_ALWAYS_INLINE v_int32 bicubicByte(const v_uint32& v)
+{
+    if constexpr (K == 3)
+        return v_reinterpret_as_s32(v_shr<24>(v));
+    else
+        return v_reinterpret_as_s32(v_and(v_shr<8*K>(v), vx_setall_u32(0xFF)));
+}
+
+#undef FETCH_INLIERS_8UC1
+#define FETCH_INLIERS_8UC1(row) { \
+    v_uint32 _d0 = bicubicGather32((const uint8_t*)src + row*srcstep, tl_ofs); \
+    R0 = bicubicByte<0>(_d0); R1 = bicubicByte<1>(_d0); R2 = bicubicByte<2>(_d0); R3 = bicubicByte<3>(_d0); }
+
+// the 4 taps of a C3 row are 12 bytes: _d0 = r0 g0 b0 r1, _d1 = g1 b1 r2 g2, _d2 = b2 r3 g3 b3
+#undef FETCH_INLIERS_8UC3
+#define FETCH_INLIERS_8UC3(row) { \
+    const uint8_t* _srcrow = (const uint8_t*)src + row*srcstep; \
+    v_uint32 _d0 = bicubicGather32(_srcrow, tl_ofs); \
+    v_uint32 _d1 = bicubicGather32(_srcrow + 4, tl_ofs); \
+    v_uint32 _d2 = bicubicGather32(_srcrow + 8, tl_ofs); \
+    R0 = bicubicByte<0>(_d0); G0 = bicubicByte<1>(_d0); B0 = bicubicByte<2>(_d0); R1 = bicubicByte<3>(_d0); \
+    G1 = bicubicByte<0>(_d1); B1 = bicubicByte<1>(_d1); R2 = bicubicByte<2>(_d1); G2 = bicubicByte<3>(_d1); \
+    B2 = bicubicByte<0>(_d2); R3 = bicubicByte<1>(_d2); G3 = bicubicByte<2>(_d2); B3 = bicubicByte<3>(_d2); }
+
+// the 4 taps of a C4 row are 16 bytes: _dk = rk gk bk ak
+#undef FETCH_INLIERS_8UC4
+#define FETCH_INLIERS_8UC4(row) { \
+    const uint8_t* _srcrow = (const uint8_t*)src + row*srcstep; \
+    v_uint32 _d0 = bicubicGather32(_srcrow, tl_ofs); \
+    v_uint32 _d1 = bicubicGather32(_srcrow + 4, tl_ofs); \
+    v_uint32 _d2 = bicubicGather32(_srcrow + 8, tl_ofs); \
+    v_uint32 _d3 = bicubicGather32(_srcrow + 12, tl_ofs); \
+    R0 = bicubicByte<0>(_d0); G0 = bicubicByte<1>(_d0); B0 = bicubicByte<2>(_d0); A0 = bicubicByte<3>(_d0); \
+    R1 = bicubicByte<0>(_d1); G1 = bicubicByte<1>(_d1); B1 = bicubicByte<2>(_d1); A1 = bicubicByte<3>(_d1); \
+    R2 = bicubicByte<0>(_d2); G2 = bicubicByte<1>(_d2); B2 = bicubicByte<2>(_d2); A2 = bicubicByte<3>(_d2); \
+    R3 = bicubicByte<0>(_d3); G3 = bicubicByte<1>(_d3); B3 = bicubicByte<2>(_d3); A3 = bicubicByte<3>(_d3); }
+
+#endif // x86
+
 #undef BICUBIC_C1_PROCESS_ROW
 #define BICUBIC_C1_PROCESS_ROW(row, fetch_inliers) \
     fetch_inliers(row); \
@@ -8097,6 +8205,15 @@ bicubicVec(const float* srcx, const float* srcy, int len,
            chtype* dst, const float* params,
            int borderType, chtype* borderVal)
 {
+    // SIMD bicubicCoeffs computes 32-bit signed byte offsets; fall back to
+    // bicubicRef (which uses ptrdiff_t) for images larger than INT_MAX bytes.
+    if (srcstep > (size_t)INT_MAX ||
+        (srcstep > 0 && (size_t)size.height > (size_t)INT_MAX / srcstep)) {
+        bicubicRef<chtype, NCHANNELS>(srcx, srcy, len, src, srcstep, size,
+                                      dst, params, borderType, borderVal);
+        return;
+    }
+
     constexpr float defaultA = -0.75f;
     float A = params ? *params : defaultA;
 
@@ -8615,69 +8732,171 @@ bicubic64fC4(const float* srcx, const float* srcy, int len,
 
 }
 
+template<typename T, void (*fn)(const float*, const float*, int, const void*, size_t, Size, T*, const float*, int, T*)>
+static void bicubicWarpWrap(const float* x, const float* y, int len, const void* src, size_t srcstep, Size srcsize, void* dst, const float* coeffs, int flags, const void* fillval)
+{
+    fn(x, y, len, src, srcstep, srcsize, (T*)dst, coeffs, flags, (T*)fillval);
+}
+
 ImgWarpFunc getBicubicWarpFunc_(int type)
 {
     if (type == CV_8UC1) {
-        return (ImgWarpFunc)bicubic8uC1;
+        return bicubicWarpWrap<uint8_t, bicubic8uC1>;
     }
     if (type == CV_8UC2) {
-        return (ImgWarpFunc)bicubic8uC2;
+        return bicubicWarpWrap<uint8_t, bicubic8uC2>;
     }
     if (type == CV_8UC3) {
-        return (ImgWarpFunc)bicubic8uC3;
+        return bicubicWarpWrap<uint8_t, bicubic8uC3>;
     }
     if (type == CV_8UC4) {
-        return (ImgWarpFunc)bicubic8uC4;
+        return bicubicWarpWrap<uint8_t, bicubic8uC4>;
     }
     if (type == CV_16UC1) {
-        return (ImgWarpFunc)bicubic16uC1;
+        return bicubicWarpWrap<uint16_t, bicubic16uC1>;
     }
     if (type == CV_16UC2) {
-        return (ImgWarpFunc)bicubic16uC2;
+        return bicubicWarpWrap<uint16_t, bicubic16uC2>;
     }
     if (type == CV_16UC3) {
-        return (ImgWarpFunc)bicubic16uC3;
+        return bicubicWarpWrap<uint16_t, bicubic16uC3>;
     }
     if (type == CV_16UC4) {
-        return (ImgWarpFunc)bicubic16uC4;
+        return bicubicWarpWrap<uint16_t, bicubic16uC4>;
     }
     if (type == CV_16SC1) {
-        return (ImgWarpFunc)bicubic16sC1;
+        return bicubicWarpWrap<int16_t, bicubic16sC1>;
     }
     if (type == CV_16SC2) {
-        return (ImgWarpFunc)bicubic16sC2;
+        return bicubicWarpWrap<int16_t, bicubic16sC2>;
     }
     if (type == CV_16SC3) {
-        return (ImgWarpFunc)bicubic16sC3;
+        return bicubicWarpWrap<int16_t, bicubic16sC3>;
     }
     if (type == CV_16SC4) {
-        return (ImgWarpFunc)bicubic16sC4;
+        return bicubicWarpWrap<int16_t, bicubic16sC4>;
     }
     if (type == CV_32FC1) {
-        return (ImgWarpFunc)bicubic32fC1;
+        return bicubicWarpWrap<float, bicubic32fC1>;
     }
     if (type == CV_32FC2) {
-        return (ImgWarpFunc)bicubic32fC2;
+        return bicubicWarpWrap<float, bicubic32fC2>;
     }
     if (type == CV_32FC3) {
-        return (ImgWarpFunc)bicubic32fC3;
+        return bicubicWarpWrap<float, bicubic32fC3>;
     }
     if (type == CV_32FC4) {
-        return (ImgWarpFunc)bicubic32fC4;
+        return bicubicWarpWrap<float, bicubic32fC4>;
     }
     if (type == CV_64FC1) {
-        return (ImgWarpFunc)bicubic64fC1;
+        return bicubicWarpWrap<double, bicubic64fC1>;
     }
     if (type == CV_64FC2) {
-        return (ImgWarpFunc)bicubic64fC2;
+        return bicubicWarpWrap<double, bicubic64fC2>;
     }
     if (type == CV_64FC3) {
-        return (ImgWarpFunc)bicubic64fC3;
+        return bicubicWarpWrap<double, bicubic64fC3>;
     }
     if (type == CV_64FC4) {
-        return (ImgWarpFunc)bicubic64fC4;
+        return bicubicWarpWrap<double, bicubic64fC4>;
     }
     return (ImgWarpFunc)nullptr;
+}
+
+// PIXEL_SIZE == 0 means the size is only known at run time.
+template<size_t PIXEL_SIZE>
+static void warpPerspectiveNearestGeneric_(const uint8_t *src, size_t srcstep, int srcrows, int srccols,
+                                           uint8_t *dst, size_t dststep, int dstrows, int dstcols,
+                                           const double dM[9], int border_type, const uint8_t *border_pixel, size_t pixel_size) {
+    const size_t esz = PIXEL_SIZE ? PIXEL_SIZE : pixel_size;
+    auto worker = [&](const Range &r) {
+        CV_INSTRUMENT_REGION();
+
+        float M[9];
+        for (int i = 0; i < 9; i++) {
+            M[i] = static_cast<float>(dM[i]);
+        }
+        int border_type_x = border_type != BORDER_CONSTANT &&
+                            border_type != BORDER_TRANSPARENT &&
+                            srccols <= 1 ? BORDER_REPLICATE : border_type;
+        int border_type_y = border_type != BORDER_CONSTANT &&
+                            border_type != BORDER_TRANSPARENT &&
+                            srcrows <= 1 ? BORDER_REPLICATE : border_type;
+        auto copy_pixel = [&](uint8_t *dstptr, int ix, int iy) {
+            const uint8_t *from;
+            if ((((unsigned)ix < (unsigned)srccols) & ((unsigned)iy < (unsigned)srcrows)) != 0) {
+                from = src + iy*srcstep + ix*esz;
+            } else if (border_type == BORDER_CONSTANT) {
+                from = border_pixel;
+            } else if (border_type == BORDER_TRANSPARENT) {
+                return;
+            } else {
+                from = src + borderInterpolate_fast(iy, srcrows, border_type_y)*srcstep
+                           + borderInterpolate_fast(ix, srccols, border_type_x)*esz;
+            }
+            memcpy(dstptr, from, esz);
+        };
+
+#if (CV_SIMD || CV_SIMD_SCALABLE)
+        constexpr int max_vlanes_32{VTraits<v_float32>::max_nlanes};
+        int vlanes_32 = VTraits<v_float32>::vlanes();
+        int uf = vlanes_32 * 2;
+
+        std::array<float, max_vlanes_32> start_indices;
+        std::iota(start_indices.data(), start_indices.data() + max_vlanes_32, 0.f);
+
+        v_float32 delta = vx_setall_f32(static_cast<float>(uf));
+        int32_t src_ix[max_vlanes_32*2],
+                src_iy[max_vlanes_32*2];
+#endif
+
+        for (int y = r.start; y < r.end; y++) {
+            uint8_t* dstptr = dst + y*dststep;
+            int x = 0;
+
+#if (CV_SIMD || CV_SIMD_SCALABLE)
+            CV_WARPPERSPECTIVE_VECTOR_COMPUTE_MAPPED_COORD1();
+            for (; x <= dstcols - uf; x += uf) {
+                CV_WARPPERSPECTIVE_VECTOR_COMPUTE_SRC_COORD();
+                CV_WARP_VECTOR_NEAREST_COMPUTE_COORD();
+                vx_store(src_ix, src_ix0);
+                vx_store(src_ix + vlanes_32, src_ix1);
+                vx_store(src_iy, src_iy0);
+                vx_store(src_iy + vlanes_32, src_iy1);
+                for (int i = 0; i < uf; i++) {
+                    copy_pixel(dstptr + (x + i)*esz, src_ix[i], src_iy[i]);
+                }
+            }
+#endif // (CV_SIMD || CV_SIMD_SCALABLE)
+
+            for (; x < dstcols; x++) {
+                float w = x*M[6] + y*M[7] + M[8];
+                float sx = (x*M[0] + y*M[1] + M[2]) / w;
+                float sy = (x*M[3] + y*M[4] + M[5]) / w;
+                CV_WARP_SCALAR_NEAREST_COMPUTE_COORD();
+                copy_pixel(dstptr + x*esz, ix, iy);
+            }
+        }
+    };
+    parallel_for_(Range(0, dstrows), worker);
+}
+
+void warpPerspectiveNearestInvoker_generic(const uint8_t *src_data, size_t src_step, int src_rows, int src_cols,
+                                           uint8_t *dst_data, size_t dst_step, int dst_rows, int dst_cols,
+                                           const double M[9], int border_type, const uint8_t *border_pixel, size_t pixel_size) {
+    auto func = warpPerspectiveNearestGeneric_<0>;
+    switch (pixel_size) {
+        case 1: func = warpPerspectiveNearestGeneric_<1>; break;
+        case 2: func = warpPerspectiveNearestGeneric_<2>; break;
+        case 3: func = warpPerspectiveNearestGeneric_<3>; break;
+        case 4: func = warpPerspectiveNearestGeneric_<4>; break;
+        case 6: func = warpPerspectiveNearestGeneric_<6>; break;
+        case 8: func = warpPerspectiveNearestGeneric_<8>; break;
+        case 12: func = warpPerspectiveNearestGeneric_<12>; break;
+        case 16: func = warpPerspectiveNearestGeneric_<16>; break;
+        // no default
+    }
+    func(src_data, src_step, src_rows, src_cols, dst_data, dst_step, dst_rows, dst_cols, M, border_type, border_pixel, pixel_size);
 }
 
 #endif // CV_CPU_OPTIMIZATION_DECLARATIONS_ONLY

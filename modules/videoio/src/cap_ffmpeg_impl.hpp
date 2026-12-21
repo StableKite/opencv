@@ -60,9 +60,6 @@ using namespace cv;
 
 #define CALC_FFMPEG_VERSION(a,b,c) ( a<<16 | b<<8 | c )
 
-#if defined _MSC_VER && _MSC_VER >= 1200
-#pragma warning( disable: 4244 4510 4610 )
-#endif
 
 #ifdef __GNUC__
 #  pragma GCC diagnostic ignored "-Wdeprecated-declarations"
@@ -162,12 +159,6 @@ inline static AVRational av_make_q(int num, int den)
 }
 #endif
 
-// GCC 4.x compilation bug. Details: https://github.com/opencv/opencv/issues/20292
-#if (defined(__GNUC__) && __GNUC__ < 5) && !defined(__clang__)
-#undef USE_AV_HW_CODECS
-#define USE_AV_HW_CODECS 0
-#endif
-
 //#define USE_AV_HW_CODECS 0
 #ifndef USE_AV_HW_CODECS
 #if LIBAVUTIL_VERSION_MAJOR >= 56 // FFMPEG 4.0+
@@ -178,9 +169,7 @@ inline static AVRational av_make_q(int num, int den)
 #endif
 #endif
 
-#if defined _MSC_VER && _MSC_VER >= 1200
-#pragma warning( default: 4244 4510 4610 )
-#endif
+
 
 #ifdef NDEBUG
 #define CV_WARN(message)
@@ -190,13 +179,6 @@ inline static AVRational av_make_q(int num, int den)
 
 #if defined _WIN32
     #include <windows.h>
-    #if defined _MSC_VER && _MSC_VER < 1900
-    struct timespec
-    {
-        time_t tv_sec;
-        long   tv_nsec;
-    };
-  #endif
 #elif defined __linux__ || defined __APPLE__ || defined __HAIKU__
     #include <unistd.h>
     #include <stdio.h>
@@ -577,6 +559,9 @@ struct CvCapture_FFMPEG
     int64_t ts_offset_avtb = 0;
     bool    ts_offset_decided = false;
 
+    /// DTS of the first demuxed video packet (stream time_base), the target of a seek to the beginning
+    int64_t first_video_dts = AV_NOPTS_VALUE_;
+
     AVIOContext     * avio_context;
 
     AVPacket          packet;
@@ -641,6 +626,7 @@ void CvCapture_FFMPEG::init()
     dts_delay_in_fps_time_base = 0;
     ts_offset_avtb = 0;
     ts_offset_decided = false;
+    first_video_dts = AV_NOPTS_VALUE_;
     first_frame_number = -1;
     memset( &rgb_picture, 0, sizeof(rgb_picture) );
     memset( &frame, 0, sizeof(frame) );
@@ -708,7 +694,7 @@ void CvCapture_FFMPEG::close()
     {
 #ifdef CV_FFMPEG_CODECPAR
 // avcodec_close removed in FFmpeg release 8.0
-# if (LIBAVCODEC_BUILD < CALC_FFMPEG_VERSION(61, 9, 108))
+# if (LIBAVCODEC_BUILD < CALC_FFMPEG_VERSION(62, 3, 100))
         avcodec_close( context );
 # endif
 #endif
@@ -1284,7 +1270,7 @@ bool CvCapture_FFMPEG::open(const char* _filename, int index, const Ptr<IStreamR
                     return result;
                 } catch (...) {
                     CV_LOG_WARNING(NULL, "FFMPEG: IStreamReader::read(" << buf_size << ") failed");
-                    return 0;
+                    return AVERROR(EIO);
                 }
             },
             NULL,
@@ -1691,6 +1677,9 @@ bool CvCapture_FFMPEG::grabFrame()
             packet.stream_index = video_stream;
         }
 
+        if (ret >= 0 && packet.stream_index == video_stream && first_video_dts == AV_NOPTS_VALUE_)
+            first_video_dts = packet.dts;
+
         if( packet.stream_index != video_stream )
         {
             _opencv_ffmpeg_av_packet_unref (&packet);
@@ -1878,6 +1867,10 @@ bool CvCapture_FFMPEG::retrieveFrame(int flag, unsigned char** data, int* step, 
             av_frame_free(&sw_picture);
             return false;
         }
+        if (av_frame_copy_props(sw_picture, picture) < 0)                                          // av_hwframe_transfer_data() copies pixels only: without the frame
+            CV_LOG_WARNING(NULL, "av_frame_copy_props failed, colorimetry falls back to defaults"); // properties, sws_scale_frame() applies BT.601 limited range whatever
+                                                                                                   // the stream signals (same as fftools/ffmpeg_dec.c). Not fatal: the
+                                                                                                   // picture is still usable. No effect with swscale < 8.12.100.
     }
 #endif
 
@@ -1912,8 +1905,13 @@ bool CvCapture_FFMPEG::retrieveFrame(int flag, unsigned char** data, int* step, 
     case AV_PIX_FMT_GRAY8: *depth = CV_8U; *cn = 1; break;
     case AV_PIX_FMT_GRAY16LE: *depth = CV_16U; *cn = 1; break;
     default:
-        CV_LOG_WARNING(NULL, "Unknown/unsupported picture format: " << av_get_pix_fmt_name(result_format)
-                       << ", will be treated as 8UC1.");
+        // Rate-limited: this branch is reached for every decoded frame, so an
+        // unconditional warning floods the logs of any caller that decodes
+        // with CAP_PROP_CONVERT_RGB=0 (e.g. to read the luma plane of a planar
+        // YUV source). The format is a property of the stream rather than of
+        // an individual frame, so one report is enough to diagnose it.
+        CV_LOG_ONCE_WARNING(NULL, "Unknown/unsupported picture format: " << av_get_pix_fmt_name(result_format)
+                       << ", will be treated as 8UC1. (reported once)");
         *depth = CV_8U;
         *cn = 1;
         break; // TODO: return false?
@@ -2030,7 +2028,21 @@ bool CvCapture_FFMPEG::retrieveFrame(int flag, unsigned char** data, int* step, 
     }
 
 #if LIBSWSCALE_BUILD >= CALC_FFMPEG_VERSION(6, 4, 100)
-    sws_scale_frame(img_convert_ctx, &rgb_picture, sw_picture);
+#ifdef AV_FRAME_FLAG_INTERLACED
+    // swscale refuses to convert between interlaced and progressive frames
+    const int field_flags = AV_FRAME_FLAG_INTERLACED | AV_FRAME_FLAG_TOP_FIELD_FIRST;
+    rgb_picture.flags = (rgb_picture.flags & ~field_flags) | (sw_picture->flags & field_flags);
+#endif
+    int sws_ret = sws_scale_frame(img_convert_ctx, &rgb_picture, sw_picture);
+    if (sws_ret < 0)
+    {
+#if USE_AV_HW_CODECS
+        if (sw_picture != picture)
+            av_frame_free(&sw_picture);
+#endif
+        CV_LOG_ERROR(NULL, "sws_scale_frame failed: " << _opencv_ffmpeg_get_error_string(sws_ret));
+        return false;
+    }
 #else
     sws_scale(
             img_convert_ctx,
@@ -2274,7 +2286,7 @@ void CvCapture_FFMPEG::get_rotation_angle()
 #if LIBAVFORMAT_BUILD >= CALC_FFMPEG_VERSION(57, 68, 100)
     const uint8_t *data = 0;
     // av_stream_get_side_data removed in FFmpeg release 8.0
-# if (LIBAVCODEC_BUILD < CALC_FFMPEG_VERSION(61, 9, 108))
+# if (LIBAVCODEC_BUILD < CALC_FFMPEG_VERSION(62, 3, 100))
     data = av_stream_get_side_data(video_st, AV_PKT_DATA_DISPLAYMATRIX, NULL);
 # else
     AVPacketSideData* sd = video_st->codecpar->coded_side_data;
@@ -2321,6 +2333,8 @@ void CvCapture_FFMPEG::seek(int64_t _frame_number)
 
         AVStream* st = ic->streams[video_stream];
         int64_t time_stamp = st->start_time;
+        if (time_stamp == AV_NOPTS_VALUE_)  // same guard as dts_to_sec(): without it the target is INT64_MIN + offset,
+            time_stamp = 0;                 // av_seek_frame() lands at position 0 and the loop below decodes every frame
         double  time_base  = r2d(st->time_base);
         int64_t ts_norm = (int64_t)(sec / time_base + 0.5);
 
@@ -2330,6 +2344,12 @@ void CvCapture_FFMPEG::seek(int64_t _frame_number)
         } else {
             time_stamp += ts_norm;
         }
+
+        // The target of frame 0 is the stream start_time, which is a PTS. Demuxers without a seek index
+        // (e.g. MPEG-TS) search by DTS, and with B-frames the DTS of the first key frame is lower than
+        // its PTS, so seeking to start_time lands after that key frame. Seek to the first packet's DTS instead.
+        if (_frame_number_temp == 0 && first_video_dts != AV_NOPTS_VALUE_)
+            time_stamp = std::min(time_stamp, first_video_dts);
 
         if (get_total_frames() > 1) av_seek_frame(ic, video_stream, time_stamp, AVSEEK_FLAG_BACKWARD);
         if(!rawMode)
@@ -2426,6 +2446,15 @@ bool CvCapture_FFMPEG::setProperty( int property_id, double value )
 
 
 ///////////////// FFMPEG CvVideoWriter implementation //////////////////////////
+struct CvVideoWriterEncoderParams_FFMPEG
+{
+    int bitrate;
+    int crf;
+    int preset;
+    int gop_size;
+    int pix_fmt;
+};
+
 struct CvVideoWriter_FFMPEG
 {
     bool open( const char* filename, int fourcc,
@@ -2463,6 +2492,7 @@ struct CvVideoWriter_FFMPEG
     bool              key_frame;
     int               pts_index;
     int               b_frame_dts_delay;
+    CvVideoWriterEncoderParams_FFMPEG enc_params;
 };
 
 static const char * icvFFMPEGErrStr(int err)
@@ -2533,6 +2563,34 @@ void CvVideoWriter_FFMPEG::init()
     key_frame = false;
     pts_index = -1;
     b_frame_dts_delay = 0;
+    enc_params.bitrate = 0;
+    enc_params.crf = -1;
+    enc_params.preset = -1;
+    enc_params.gop_size = 0;
+    enc_params.pix_fmt = 0;
+}
+
+static AVPixelFormat icv_fourcc_to_pix_fmt_FFMPEG(int fourcc)
+{
+    const AVPixFmtDescriptor* desc = NULL;
+    while ((desc = av_pix_fmt_desc_next(desc)) != NULL)
+    {
+        const AVPixelFormat fmt = av_pix_fmt_desc_get_id(desc);
+        if (avcodec_pix_fmt_to_codec_tag(fmt) == (unsigned int)fourcc)
+            return fmt;
+    }
+    return AV_PIX_FMT_NONE;
+}
+
+static const char* icv_preset_to_string_FFMPEG(int preset)
+{
+    static const char* const names[] = {
+        "ultrafast", "superfast", "veryfast", "faster", "fast",
+        "medium", "slow", "slower", "veryslow", "placebo"
+    };
+    if (preset < 0 || preset >= (int)(sizeof(names) / sizeof(names[0])))
+        return NULL;
+    return names[preset];
 }
 
 /**
@@ -2578,7 +2636,8 @@ static AVCodecContext * icv_configure_video_stream_FFMPEG(AVFormatContext *oc,
                                                    AVStream *st,
                                                    const AVCodec* codec,
                                                    int w, int h, int bitrate,
-                                                   double fps, AVPixelFormat pixel_format, int fourcc, AVCodecID codec_id)
+                                                   double fps, AVPixelFormat pixel_format, int fourcc, AVCodecID codec_id,
+                                                   const CvVideoWriterEncoderParams_FFMPEG& enc)
 {
 #ifdef CV_FFMPEG_CODECPAR
     AVCodecContext *c = avcodec_alloc_context3(codec);
@@ -2629,18 +2688,40 @@ static AVCodecContext * icv_configure_video_stream_FFMPEG(AVFormatContext *oc,
     c->time_base.den = frame_rate;
     c->time_base.num = frame_rate_base;
     /* adjust time base for supported framerates */
-    const AVRational *supported_framerates = NULL;
-#if LIBAVCODEC_VERSION_MAJOR >= 63
-    if (codec) {
-        const void *configs = NULL;
-        if (avcodec_get_supported_config(NULL, codec, AV_CODEC_CONFIG_FRAME_RATE, 0, &configs, NULL) >= 0)
-            supported_framerates = static_cast<const AVRational *>(configs);
+#if LIBAVCODEC_BUILD >= CALC_FFMPEG_VERSION(61, 13, 100)
+    if (codec){
+        const AVRational *supported_framerates = NULL;
+        int num_supported_framerates = 0;
+        int ret = avcodec_get_supported_config(NULL, codec, AV_CODEC_CONFIG_FRAME_RATE, 0,
+                                               (const void **)&supported_framerates, &num_supported_framerates);
+
+        if (ret >= 0 && supported_framerates && num_supported_framerates > 0){
+            AVRational req = {frame_rate, frame_rate_base};
+            const AVRational *best=NULL;
+            AVRational best_error= {INT_MAX, 1};
+            for(int i = 0; i < num_supported_framerates; i++){
+                const AVRational *p = &supported_framerates[i];
+                AVRational error = av_sub_q(req, *p);
+                if(error.num <0) error.num *= -1;
+                if(av_cmp_q(error, best_error) < 0){
+                    best_error = error;
+                    best = p;
+                }
+            }
+            if (best == NULL)
+            {
+                #ifdef CV_FFMPEG_CODECPAR
+                avcodec_free_context(&c);
+                #endif
+                return NULL;
+            }
+            c->time_base.den = best->num;
+            c->time_base.num = best->den;
+        }
     }
 #else
-    supported_framerates = codec ? codec->supported_framerates : NULL;
-#endif
-    if(supported_framerates){
-        const AVRational *p= supported_framerates;
+    if(codec && codec->supported_framerates){
+        const AVRational *p= codec->supported_framerates;
         AVRational req = {frame_rate, frame_rate_base};
         const AVRational *best=NULL;
         AVRational best_error= {INT_MAX, 1};
@@ -2662,6 +2743,7 @@ static AVCodecContext * icv_configure_video_stream_FFMPEG(AVFormatContext *oc,
         c->time_base.den= best->num;
         c->time_base.num= best->den;
     }
+#endif
 
     c->gop_size = 12; /* emit one intra frame every twelve frames at most */
     c->pix_fmt = pixel_format;
@@ -2684,8 +2766,42 @@ static AVCodecContext * icv_configure_video_stream_FFMPEG(AVFormatContext *oc,
       c->gop_size = -1;
       c->qmin = -1;
       c->bit_rate = 0;
-      if (c->priv_data)
+      if (c->priv_data && enc.crf < 0 && enc.bitrate <= 0)
           av_opt_set(c->priv_data,"crf","23", 0);
+    }
+
+    if (enc.gop_size > 0)
+        c->gop_size = enc.gop_size;
+
+    if (enc.bitrate > 0)
+        c->bit_rate = enc.bitrate;
+
+    if (enc.crf >= 0)
+    {
+        if (!c->priv_data || av_opt_set_int(c->priv_data, "crf", enc.crf, 0) < 0)
+        {
+            CV_LOG_ERROR(NULL, "VIDEOIO/FFMPEG: encoder '" << (codec ? codec->name : "unknown")
+                               << "' does not support VIDEOWRITER_PROP_CRF. Bailout");
+#ifdef CV_FFMPEG_CODECPAR
+            avcodec_free_context(&c);
+#endif
+            return NULL;
+        }
+        c->bit_rate = 0;
+    }
+
+    if (enc.preset >= 0)
+    {
+        const char* preset_name = icv_preset_to_string_FFMPEG(enc.preset);
+        if (!preset_name || !c->priv_data || av_opt_set(c->priv_data, "preset", preset_name, 0) < 0)
+        {
+            CV_LOG_ERROR(NULL, "VIDEOIO/FFMPEG: encoder '" << (codec ? codec->name : "unknown")
+                               << "' does not support VIDEOWRITER_PROP_PRESET value " << enc.preset << ". Bailout");
+#ifdef CV_FFMPEG_CODECPAR
+            avcodec_free_context(&c);
+#endif
+            return NULL;
+        }
     }
 
     // some formats want stream headers to be separate
@@ -2850,7 +2966,13 @@ bool CvVideoWriter_FFMPEG::writeFrame( const unsigned char* data, int step, int 
         CV_Assert(false);
     }
 
-    if( (width & -2) != frame_width || (height & -2) != frame_height || !data )
+    if ((width & -2) != frame_width || (height & -2) != frame_height)
+    {
+        CV_LOG_WARNING(NULL, "write frame failed - expected frame size " << frame_width << "x" << frame_height
+                             << " but got " << width << "x" << height);
+        return false;
+    }
+    if (!data)
         return false;
     width = frame_width;
     height = frame_height;
@@ -3019,6 +3141,23 @@ double CvVideoWriter_FFMPEG::getProperty(int propId) const
         return static_cast<double>(use_opencl);
     }
 #endif
+    if (propId == VIDEOWRITER_PROP_BITRATE)
+        return static_cast<double>(enc_params.bitrate);
+    else if (propId == VIDEOWRITER_PROP_GOP_SIZE)
+        return static_cast<double>(enc_params.gop_size);
+    else if (propId == VIDEOWRITER_PROP_CRF)
+        return static_cast<double>(enc_params.crf);
+    else if (propId == VIDEOWRITER_PROP_PRESET)
+        return static_cast<double>(enc_params.preset);
+    else if (propId == VIDEOWRITER_PROP_COLOR_SPACE)
+    {
+        if (context)
+        {
+            const unsigned int tag = avcodec_pix_fmt_to_codec_tag(context->pix_fmt);
+            if (tag != 0)
+                return static_cast<double>(tag);
+        }
+    }
     return CAP_PROP_UNKNOWN;
 }
 
@@ -3214,6 +3353,18 @@ bool CvVideoWriter_FFMPEG::open( const char * filename, int fourcc,
     }
 
     bool enable_alpha = params.get<bool>(VIDEOWRITER_PROP_ENABLE_ALPHA, false);
+
+    enc_params.bitrate = params.get<int>(VIDEOWRITER_PROP_BITRATE, 0);
+    enc_params.crf = params.get<int>(VIDEOWRITER_PROP_CRF, -1);
+    enc_params.preset = params.get<int>(VIDEOWRITER_PROP_PRESET, -1);
+    enc_params.gop_size = params.get<int>(VIDEOWRITER_PROP_GOP_SIZE, 0);
+    enc_params.pix_fmt = params.get<int>(VIDEOWRITER_PROP_COLOR_SPACE, 0);
+
+    if (enc_params.crf < -1 || enc_params.preset < -1)
+    {
+        CV_LOG_ERROR(NULL, "VIDEOIO/FFMPEG: invalid VIDEOWRITER_PROP_CRF or VIDEOWRITER_PROP_PRESET value. Bailout");
+        return false;
+    }
 
     if (params.warnUnusedParameters())
     {
@@ -3455,6 +3606,19 @@ bool CvVideoWriter_FFMPEG::open( const char * filename, int fourcc,
         break;
     }
 
+    if (enc_params.pix_fmt != 0)
+    {
+        const AVPixelFormat requested = icv_fourcc_to_pix_fmt_FFMPEG(enc_params.pix_fmt);
+        if (requested == AV_PIX_FMT_NONE)
+        {
+            CV_LOG_ERROR(NULL, "VIDEOIO/FFMPEG: unknown VIDEOWRITER_PROP_COLOR_SPACE '"
+                               << cv::format("%c%c%c%c", CV_TAG_TO_PRINTABLE_CHAR4(enc_params.pix_fmt))
+                               << "'. Bailout");
+            return false;
+        }
+        codec_pix_fmt = requested;
+    }
+
     double bitrate = std::min(bitrate_scale*fps*width*height, (double)INT_MAX/2);
 
     if (codec_id == AV_CODEC_ID_NONE) {
@@ -3501,6 +3665,12 @@ bool CvVideoWriter_FFMPEG::open( const char * filename, int fourcc,
                 av_buffer_unref(&hw_device_ctx);
             if (hw_type != AV_HWDEVICE_TYPE_NONE)
             {
+                if (enc_params.pix_fmt != 0 && codec_pix_fmt != HW_DEFAULT_SW_FORMAT)
+                {
+                    CV_LOG_INFO(NULL, "VIDEOIO/FFMPEG: skipping " << av_hwdevice_get_type_name(hw_type)
+                                      << " acceleration, HW encoding supports only NV12 for VIDEOWRITER_PROP_COLOR_SPACE");
+                    continue;
+                }
                 codec = hw_find_codec(codec_id, hw_type, av_codec_is_encoder, accel_iter.disabled_codecs().c_str(), &hw_format);
                 if (!codec)
                     continue;
@@ -3533,7 +3703,7 @@ bool CvVideoWriter_FFMPEG::open( const char * filename, int fourcc,
 #endif
         context = icv_configure_video_stream_FFMPEG(oc, video_st, codec,
                                               width, height, (int) (bitrate + 0.5),
-                                              fps, format, fourcc, codec_id);
+                                              fps, format, fourcc, codec_id, enc_params);
         if (!context)
         {
             continue;
@@ -3559,11 +3729,18 @@ bool CvVideoWriter_FFMPEG::open( const char * filename, int fourcc,
 #endif
         }
 
-        int64_t lbit_rate = (int64_t) context->bit_rate;
-        lbit_rate += (int64_t)(bitrate / 2);
-        lbit_rate = std::min(lbit_rate, (int64_t) INT_MAX);
-        context->bit_rate_tolerance = (int) lbit_rate;
-        context->bit_rate = (int) lbit_rate;
+        if (enc_params.bitrate > 0)
+        {
+            context->bit_rate_tolerance = enc_params.bitrate;
+        }
+        else if (enc_params.crf < 0)
+        {
+            int64_t lbit_rate = (int64_t) context->bit_rate;
+            lbit_rate += (int64_t)(bitrate / 2);
+            lbit_rate = std::min(lbit_rate, (int64_t) INT_MAX);
+            context->bit_rate_tolerance = (int) lbit_rate;
+            context->bit_rate = (int) lbit_rate;
+        }
 
         /* open the codec */
         err = !encode_video ? 0 : avcodec_open2(context, codec, NULL);

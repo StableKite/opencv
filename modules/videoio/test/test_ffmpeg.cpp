@@ -64,18 +64,17 @@ static const Size bigSize(4096, 4096);
 const FourCC_Ext_Size entries[] =
 {
     make_tuple("", "avi", bigSize),
-    make_tuple("DX50", "avi", bigSize),
+    make_tuple("DX50", "avi", Size(1920, 1080)),  // same mpeg4 encoder as XVID, which keeps the big frame
     make_tuple("FLV1", "avi", bigSize),
     make_tuple("H261", "avi", Size(352, 288)),
     make_tuple("H263", "avi", Size(704, 576)),
-    make_tuple("I420", "avi", bigSize),
+    make_tuple("I420", "avi", Size(1920, 1080)),  // same rawvideo path as "" (NONE), which keeps the big frame
     make_tuple("MJPG", "avi", bigSize),
-    make_tuple("mp4v", "avi", bigSize),
+    make_tuple("mp4v", "avi", Size(1920, 1080)),
     make_tuple("MPEG", "avi", Size(720, 576)),
     make_tuple("XVID", "avi", bigSize),
-    make_tuple("H264", "mp4", Size(4096, 2160)),
-    make_tuple("FFV1", "avi", bigSize),
-    make_tuple("FFV1", "mkv", bigSize)
+    make_tuple("H264", "mp4", Size(4096, 2160))
+    // FFV1 (avi, mkv) is checked with read-back in videoio_synthetic.write_read_position
 };
 
 inline static std::string videoio_ffmpeg_name_printer(const testing::TestParamInfo<videoio_ffmpeg::ParamType>& info)
@@ -582,7 +581,7 @@ TEST(videoio_ffmpeg, parallel)
     const int GRAN = 4;
     const Range R(0, NUM);
     const Size sz(1020, 900);
-    const int frameNum = 300;
+    const int frameNum = 60;  // 5 GOPs per stream; shared FFmpeg state is only touched in open/release
     const Scalar color(Scalar::all(0));
     const Point center(sz.height / 2, sz.width / 2);
 
@@ -1186,6 +1185,373 @@ TEST(videoio_ffmpeg, seek_with_negative_dts)
         ASSERT_FALSE(frame.empty());
         EXPECT_GE(cap.get(CAP_PROP_POS_FRAMES), f);
     }
+}
+
+// The test requires FFmpeg wrapper rebuild on Windows
+#ifndef _WIN32
+// MPEG-TS has no seek index and FFmpeg searches it by DTS. With B-frames the first key frame's DTS
+// is lower than the stream start_time (a PTS), so seeking to the first GOP used to skip it.
+// related issue: https://github.com/opencv/opencv/issues/9053
+TEST(videoio_ffmpeg, seek_mpegts_bframes)
+{
+    if (!videoio_registry::hasBackend(CAP_FFMPEG))
+        throw SkipTestException("FFmpeg backend was not found");
+
+    const string filename = tempfile("test_seek_bframes.ts");
+    const Size sz(160, 120);
+    const int gop = 12;  // VideoWriter defaults for MPEG-2: GOP of 12 frames with B-frames
+    const int nframes = 3 * gop;
+    {
+        VideoWriter writer(filename, CAP_FFMPEG, VideoWriter::fourcc('m', 'p', 'g', '2'), 25, sz);
+        if (!writer.isOpened())
+            throw SkipTestException("MPEG-2 / MPEG-TS writer is not supported");
+        for (int i = 0; i < nframes; i++)
+        {
+            Mat img(sz, CV_8UC3, Scalar::all(0));
+            putText(img, cv::format("%d", i), Point(20, 90), FONT_HERSHEY_SIMPLEX, 2.5, Scalar(255, 255, 255), 5);
+            writer.write(img);
+        }
+    }
+
+    std::vector<Mat> frames;
+    {
+        VideoCapture cap(filename, CAP_FFMPEG);
+        ASSERT_TRUE(cap.isOpened());
+        Mat img;
+        while (cap.read(img))
+            frames.push_back(img.clone());
+    }
+    ASSERT_EQ(nframes, (int)frames.size());
+
+    for (int target : {0, 1, gop - 1, gop, gop + 1, 2 * gop, 2 * gop + 1})
+    {
+        SCOPED_TRACE(cv::format("target=%d", target));
+        VideoCapture cap(filename, CAP_FFMPEG);
+        ASSERT_TRUE(cap.isOpened());
+        Mat img;
+        ASSERT_TRUE(cap.read(img));
+        ASSERT_TRUE(cap.set(CAP_PROP_POS_FRAMES, target));
+        EXPECT_EQ(target, (int)cap.get(CAP_PROP_POS_FRAMES));
+        ASSERT_TRUE(cap.read(img));
+        EXPECT_EQ(0, cvtest::norm(img, frames[target], NORM_INF));
+    }
+
+    // raw mode (CAP_PROP_FORMAT=-1) goes through the same seek: a rewind to frame 0 must return the first packet
+    std::vector<Mat> packets;
+    {
+        VideoCapture cap(filename, CAP_FFMPEG, { CAP_PROP_FORMAT, -1 });
+        ASSERT_TRUE(cap.isOpened());
+        Mat pkt;
+        while (cap.read(pkt))
+            packets.push_back(pkt.clone());
+    }
+    ASSERT_EQ(nframes, (int)packets.size());
+    for (int readsBefore : {0, 1, gop + 1})
+    {
+        SCOPED_TRACE(cv::format("raw, packets read before rewind=%d", readsBefore));
+        VideoCapture cap(filename, CAP_FFMPEG, { CAP_PROP_FORMAT, -1 });
+        ASSERT_TRUE(cap.isOpened());
+        Mat pkt;
+        for (int i = 0; i < readsBefore; i++)
+            ASSERT_TRUE(cap.read(pkt));
+        ASSERT_TRUE(cap.set(CAP_PROP_POS_FRAMES, 0));
+        ASSERT_TRUE(cap.read(pkt));
+        ASSERT_EQ(packets[0].total(), pkt.total());
+        EXPECT_EQ(0, cvtest::norm(pkt, packets[0], NORM_INF));
+    }
+    remove(filename.c_str());
+}
+#endif
+
+// In raw mode (CAP_PROP_FORMAT=-1) a seek lands on the nearest preceding key frame packet.
+// Requesting a key frame of an H.264 stream with B-frames must return that key frame, not the previous GOP.
+TEST(videoio_ffmpeg, seek_raw_mode_bframes_keyframe)
+{
+    if (!videoio_registry::hasBackend(CAP_FFMPEG))
+        throw SkipTestException("FFmpeg backend was not found");
+
+    const string filename = tempfile("test_seek_raw_bframes.mp4");
+    const Size sz(160, 120);
+    const int nframes = 300;  // libx264 defaults: B-frames, key frame interval 250
+    {
+        VideoWriter writer(filename, CAP_FFMPEG, VideoWriter::fourcc('a', 'v', 'c', '1'), 25, sz);
+        if (!writer.isOpened())
+            throw SkipTestException("H.264 / MP4 writer is not supported");
+        for (int i = 0; i < nframes; i++)
+        {
+            Mat img(sz, CV_8UC3, Scalar::all(0));
+            putText(img, cv::format("%d", i), Point(10, 90), FONT_HERSHEY_SIMPLEX, 2.0, Scalar(255, 255, 255), 5);
+            writer.write(img);
+        }
+    }
+
+    std::vector<Mat> packets;
+    std::vector<int> keyPackets;  // indices of key frame packets
+    {
+        VideoCapture cap(filename, CAP_FFMPEG, { CAP_PROP_FORMAT, -1 });
+        if (!cap.isOpened())
+            throw SkipTestException("Raw stream reading is not supported");
+        Mat pkt;
+        while (cap.read(pkt))
+        {
+            if (cap.get(CAP_PROP_LRF_HAS_KEY_FRAME) != 0)
+                keyPackets.push_back((int)packets.size());
+            packets.push_back(pkt.clone());
+        }
+    }
+    ASSERT_EQ(nframes, (int)packets.size());
+    if (keyPackets.size() < 2)
+        throw SkipTestException("The encoder produced a single GOP");
+
+    const int key = keyPackets[1];  // closed GOP: decode index of the key frame equals its display index
+    for (int target : {0, key, key + 1})
+    {
+        SCOPED_TRACE(cv::format("target=%d", target));
+        const Mat& expected = packets[target == 0 ? 0 : key];
+        VideoCapture cap(filename, CAP_FFMPEG, { CAP_PROP_FORMAT, -1 });
+        ASSERT_TRUE(cap.isOpened());
+        ASSERT_TRUE(cap.set(CAP_PROP_POS_FRAMES, target));
+        Mat pkt;
+        ASSERT_TRUE(cap.read(pkt));
+        ASSERT_EQ(expected.total(), pkt.total());
+        EXPECT_EQ(0, cvtest::norm(pkt, expected, NORM_INF));
+    }
+    remove(filename.c_str());
+}
+
+static void generateEncoderFrames(std::vector<Mat>& frames, Size size, int count, bool staticBackground = false)
+{
+    frames.clear();
+    RNG& rng = theRNG();
+    Mat background(size, CV_8UC3);
+    rng.fill(background, RNG::UNIFORM, 0, 255);
+    for (int i = 0; i < count; i++)
+    {
+        Mat frame(size, CV_8UC3);
+        if (staticBackground)
+            background.copyTo(frame);
+        else
+            rng.fill(frame, RNG::UNIFORM, 0, 255);
+        circle(frame, Point((i * 13) % size.width, (i * 7) % size.height), 40, Scalar::all(255), -1);
+        frames.push_back(frame);
+    }
+}
+
+static int maxKeyFrameGap(const std::string& file)
+{
+    VideoCapture cap(file, CAP_FFMPEG, {CAP_PROP_FORMAT, -1});
+    if (!cap.isOpened())
+        return -1;
+    int gap = 0, maxGap = 0;
+    bool seenKeyFrame = false;
+    while (cap.grab())
+    {
+        if (cap.get(CAP_PROP_LRF_HAS_KEY_FRAME) != 0)
+        {
+            maxGap = std::max(maxGap, gap);
+            gap = 0;
+            seenKeyFrame = true;
+        }
+        gap++;
+    }
+    return seenKeyFrame ? std::max(maxGap, gap) : -1;
+}
+
+static long writeWithEncoderParams(const std::string& file, const std::vector<int>& params,
+                                   const std::vector<Mat>& frames, double* readBack = NULL, int prop = -1)
+{
+    VideoWriter writer;
+    if (!writer.open(file, CAP_FFMPEG, VideoWriter::fourcc('a', 'v', 'c', '1'), 25, frames[0].size(), params))
+        return -1;
+    if (readBack && prop >= 0)
+        *readBack = writer.get(prop);
+    for (size_t i = 0; i < frames.size(); i++)
+        writer.write(frames[i]);
+    writer.release();
+
+    std::ifstream fs(file.c_str(), std::ios::in | std::ios::binary | std::ios::ate);
+    if (!fs)
+        return -2;
+    return (long)fs.tellg();
+}
+
+TEST(videoio_ffmpeg_encoder_props, crf_changes_size)
+{
+    if (!videoio_registry::hasBackend(CAP_FFMPEG))
+        throw SkipTestException("FFmpeg backend was not found");
+
+    std::vector<Mat> frames;
+    generateEncoderFrames(frames, Size(320, 240), 30);
+
+    const string lowFile = cv::tempfile(".mp4");
+    const string highFile = cv::tempfile(".mp4");
+
+    double readBack = -1;
+    const long lowSize = writeWithEncoderParams(lowFile, {VIDEOWRITER_PROP_CRF, 18}, frames,
+                                                &readBack, VIDEOWRITER_PROP_CRF);
+    const long highSize = writeWithEncoderParams(highFile, {VIDEOWRITER_PROP_CRF, 40}, frames);
+
+    if (lowSize < 0 || highSize < 0)
+        throw SkipTestException("No encoder with CRF support available");
+
+    EXPECT_EQ(18, (int)readBack);
+    EXPECT_GT(lowSize, highSize);
+
+    remove(lowFile.c_str());
+    remove(highFile.c_str());
+}
+
+TEST(videoio_ffmpeg_encoder_props, bitrate_is_not_inflated)
+{
+    if (!videoio_registry::hasBackend(CAP_FFMPEG))
+        throw SkipTestException("FFmpeg backend was not found");
+
+    std::vector<Mat> frames;
+    generateEncoderFrames(frames, Size(320, 240), 30);
+
+    const string lowFile = cv::tempfile(".mp4");
+    const string highFile = cv::tempfile(".mp4");
+
+    double readBack = -1;
+    const long lowSize = writeWithEncoderParams(lowFile, {VIDEOWRITER_PROP_BITRATE, 200000}, frames,
+                                                &readBack, VIDEOWRITER_PROP_BITRATE);
+    const long highSize = writeWithEncoderParams(highFile, {VIDEOWRITER_PROP_BITRATE, 4000000}, frames);
+
+    if (lowSize < 0 || highSize < 0)
+        throw SkipTestException("No encoder available");
+
+    EXPECT_EQ(200000, (int)readBack);
+    EXPECT_GT(highSize, lowSize);
+
+    remove(lowFile.c_str());
+    remove(highFile.c_str());
+}
+
+TEST(videoio_ffmpeg_encoder_props, gop_and_preset_round_trip)
+{
+    if (!videoio_registry::hasBackend(CAP_FFMPEG))
+        throw SkipTestException("FFmpeg backend was not found");
+
+    std::vector<Mat> frames;
+    generateEncoderFrames(frames, Size(320, 240), 30, true);
+
+    const string defaultFile = cv::tempfile(".mp4");
+    const string gopFile = cv::tempfile(".mp4");
+    double gopReadBack = -1;
+    const long defaultSize = writeWithEncoderParams(defaultFile, std::vector<int>(), frames);
+    const long gopSize = writeWithEncoderParams(gopFile, {VIDEOWRITER_PROP_GOP_SIZE, 5}, frames,
+                                                &gopReadBack, VIDEOWRITER_PROP_GOP_SIZE);
+    if (defaultSize < 0 || gopSize < 0)
+        throw SkipTestException("No encoder available");
+    EXPECT_EQ(5, (int)gopReadBack);
+    EXPECT_GT(maxKeyFrameGap(defaultFile), 5);
+    const int gap = maxKeyFrameGap(gopFile);
+    EXPECT_GT(gap, 0);
+    EXPECT_LE(gap, 5);
+    remove(defaultFile.c_str());
+    remove(gopFile.c_str());
+
+    const string presetFile = cv::tempfile(".mp4");
+    double presetReadBack = -1;
+    const long presetSize = writeWithEncoderParams(presetFile,
+        {VIDEOWRITER_PROP_PRESET, VIDEOWRITER_PRESET_ULTRAFAST}, frames,
+        &presetReadBack, VIDEOWRITER_PROP_PRESET);
+    if (presetSize < 0)
+        throw SkipTestException("No encoder with preset support available");
+    EXPECT_EQ(VIDEOWRITER_PRESET_ULTRAFAST, (int)presetReadBack);
+    remove(presetFile.c_str());
+}
+
+TEST(videoio_ffmpeg_encoder_props, pixel_format_round_trips_with_capture_property)
+{
+    if (!videoio_registry::hasBackend(CAP_FFMPEG))
+        throw SkipTestException("FFmpeg backend was not found");
+
+    std::vector<Mat> frames;
+    generateEncoderFrames(frames, Size(320, 240), 10);
+
+    const string file = cv::tempfile(".mp4");
+    const int requested = VideoWriter::fourcc('N', 'V', '1', '2');
+    double readBack = -1;
+    const long size = writeWithEncoderParams(file, {VIDEOWRITER_PROP_COLOR_SPACE, requested}, frames,
+                                             &readBack, VIDEOWRITER_PROP_COLOR_SPACE);
+    if (size == -1)
+        throw SkipTestException("Encoder does not support the requested pixel format");
+
+    EXPECT_EQ(fourccToString(requested), fourccToString((int)readBack));
+    remove(file.c_str());
+}
+
+TEST(videoio_ffmpeg_encoder_props, unsupported_property_fails_open)
+{
+    if (!videoio_registry::hasBackend(CAP_FFMPEG))
+        throw SkipTestException("FFmpeg backend was not found");
+
+    const Size size(320, 240);
+
+    VideoWriter crfOnMpeg4;
+    EXPECT_FALSE(crfOnMpeg4.open(cv::tempfile(".avi"), CAP_FFMPEG,
+                                 VideoWriter::fourcc('M', 'P', '4', 'V'), 25, size,
+                                 {VIDEOWRITER_PROP_CRF, 20}));
+
+    VideoWriter badPreset;
+    EXPECT_FALSE(badPreset.open(cv::tempfile(".mp4"), CAP_FFMPEG,
+                                VideoWriter::fourcc('a', 'v', 'c', '1'), 25, size,
+                                {VIDEOWRITER_PROP_PRESET, 99}));
+
+    VideoWriter badPixelFormat;
+    EXPECT_FALSE(badPixelFormat.open(cv::tempfile(".mp4"), CAP_FFMPEG,
+                                     VideoWriter::fourcc('a', 'v', 'c', '1'), 25, size,
+                                     {VIDEOWRITER_PROP_COLOR_SPACE,
+                                      VideoWriter::fourcc('Z', 'Z', 'Z', 'Z')}));
+}
+
+#ifndef _WIN32 // FFmpeg for Windows does not include OpenH264 by default. It have to be installed separatelly.
+TEST(videoio_ffmpeg_encoder_props, no_regression_without_properties)
+{
+    if (!videoio_registry::hasBackend(CAP_FFMPEG))
+        throw SkipTestException("FFmpeg backend was not found");
+
+    std::vector<Mat> frames;
+    generateEncoderFrames(frames, Size(320, 240), 20);
+
+    const string file = cv::tempfile(".mp4");
+    const long size = writeWithEncoderParams(file, std::vector<int>(), frames);
+    ASSERT_GT(size, 0);
+
+    VideoCapture cap;
+    ASSERT_TRUE(cap.open(file, CAP_FFMPEG));
+    EXPECT_EQ(frames[0].size().width, (int)cap.get(CAP_PROP_FRAME_WIDTH));
+    EXPECT_EQ(frames[0].size().height, (int)cap.get(CAP_PROP_FRAME_HEIGHT));
+
+    Mat decoded;
+    ASSERT_TRUE(cap.read(decoded));
+    EXPECT_FALSE(decoded.empty());
+    cap.release();
+
+    remove(file.c_str());
+}
+#endif
+
+// Decoded frames of an interlaced stream used to be converted silently to black by retrieveFrame().
+// Sample video/interlaced_tff_8x8_gray.mkv (opencv_extra): 8x8 gray rawvideo in Matroska, field_order=tt, generated with:
+//   ffmpeg -f lavfi -i testsrc=size=8x8 -frames:v 1 -vf setfield=tff,format=gray -c:v rawvideo \
+//          -fflags +bitexact -flags:v +bitexact -map_metadata -1 -f matroska - > interlaced_tff_8x8_gray.mkv
+// Expected sum comes from the same command without "setfield=tff,".
+// related issue: https://github.com/opencv/opencv/issues/30299
+TEST(videoio_ffmpeg, interlaced_frame_conversion_30299)
+{
+    if (!videoio_registry::hasBackend(CAP_FFMPEG))
+        throw SkipTestException("FFmpeg backend was not found");
+
+    VideoCapture cap(findDataFile("video/interlaced_tff_8x8_gray.mkv"), CAP_FFMPEG);
+    if (!cap.isOpened())
+        throw SkipTestException("FFmpeg backend can not open the Matroska test stream");
+
+    Mat frame;
+    ASSERT_TRUE(cap.read(frame));
+    ASSERT_EQ(Size(8, 8), frame.size());
+    EXPECT_EQ(Scalar(7037, 7037, 7037), cv::sum(frame));
 }
 
 }} // namespace

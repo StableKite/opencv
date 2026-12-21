@@ -476,60 +476,6 @@ CV_CPU_OPTIMIZATION_NAMESPACE_BEGIN
 
 #endif
 
-// Compute number of spatial chunks for load balancing across threads.
-static int computeSpatChunks(int total_blocks, int planeblocks, int min_per_chunk = 16) {
-    int nSpatChunks = 1;
-    int nthreads = cv::getNumThreads();
-    int target_tasks = nthreads * 8;
-    if (total_blocks < target_tasks && planeblocks > min_per_chunk) {
-        nSpatChunks = (target_tasks + total_blocks - 1) / total_blocks;
-        int max_chunks = planeblocks / min_per_chunk;
-        nSpatChunks = std::min(nSpatChunks, std::max(1, max_chunks));
-    }
-    return nSpatChunks;
-}
-
-static void setupActivation(const ConvState& cs, int K,
-                             FastActivation& fastActivation, const float*& activParams,
-                             ActivationFunc& activation, float& maxval, float& defaultAlpha) {
-    fastActivation = cs.fastActivation;
-    activParams = cs.activParams.data();
-    activation = cs.activation;
-    maxval = FLT_MAX;
-    defaultAlpha = 0.f;
-    if (fastActivation == FAST_ACTIV_CLIP) {
-        CV_Assert(cs.activParams.size() == 2u);
-        maxval = activParams[1];
-    } else if (fastActivation == FAST_ACTIV_RELU) {
-        CV_Assert(!activParams);
-    } else if (fastActivation == FAST_ACTIV_LEAKY_RELU) {
-        CV_Assert(cs.activParams.size() == 1u);
-        defaultAlpha = activParams[0];
-    } else if (fastActivation == FAST_ACTIV_PRELU) {
-        CV_Assert(cs.activParams.size() == size_t(K));
-    } else {
-        // FAST_ACTIV_NONE: activation (if any) is handled via function pointer
-        defaultAlpha = 1.f;
-    }
-}
-
-static void fillCoeffBufs(FastActivation fastActivation, const float* activParams, float defaultAlpha,
-                           int k_count, int k_base,
-                           const float* scaleptr, const float* biasptr,
-                           float* scalebuf, float* biasbuf, float* alphabuf, int K0) {
-    int kk = 0;
-    for (; kk < k_count; kk++) {
-        scalebuf[kk] = scaleptr ? scaleptr[k_base + kk] : 1.f;
-        biasbuf[kk] = biasptr ? biasptr[k_base + kk] : 0.f;
-        alphabuf[kk] = fastActivation == FAST_ACTIV_PRELU ? activParams[k_base + kk] : defaultAlpha;
-    }
-    for (; kk < K0; kk++) {
-        scalebuf[kk] = 0.f;
-        biasbuf[kk] = 0.f;
-        alphabuf[kk] = 0.f;
-    }
-}
-
 #ifdef CONV_ENABLE_SIMD
 static bool simdTailAdjust(int spat_block_size, int& p, int p0, int p1, int K0,
                             float*& outptr, const float*& resptr) {
@@ -702,8 +648,10 @@ static void conv32fC8_1x1(const void* inp__, const void* residual__, void* out__
         memset(out__, 0, outtotal*sizeof(float));
     }
 
-    int nSpatChunks_ = computeSpatChunks(total_blocks, planeblocks_);
+    const double pix_macs = convBlockMacsPerPixel(cs);
+    int nSpatChunks_ = computeSpatChunks(total_blocks, planeblocks_, pix_macs);
     int total_tasks = total_blocks * nSpatChunks_;
+    const double nstripes = convStripes(total_tasks, pix_macs * total_blocks * planeblocks_);
 
     parallel_for_(Range(0, total_tasks), [&](const Range& range) {
         constexpr int SPAT_BLOCK_SIZE = 10;
@@ -841,7 +789,7 @@ static void conv32fC8_1x1(const void* inp__, const void* residual__, void* out__
                 scatterScalarOut(aligned_k, k_base, k_count, K0shift, K0, planesize, outptr, outbuf);
             }
         }
-    });
+    }, nstripes);
 }
 
 #if CV_SIMD256 && defined(__AVX2__)
@@ -869,8 +817,10 @@ static void conv32fC8_1x1_kpair(const void* inp__, const void* residual__, void*
     int Kpair_ = Kblk_ / 2;
     int total_blocks_pair = N * cs.ngroups * Kpair_;
 
-    int nSpatChunks_ = computeSpatChunks(total_blocks_pair, planeblocks_);
+    const double pix_macs = 2 * convBlockMacsPerPixel(cs);
+    int nSpatChunks_ = computeSpatChunks(total_blocks_pair, planeblocks_, pix_macs);
     int total_tasks = total_blocks_pair * nSpatChunks_;
+    const double nstripes = convStripes(total_tasks, pix_macs * total_blocks_pair * planeblocks_);
 
     parallel_for_(Range(0, total_tasks), [&](const Range& range) {
         constexpr int SPAT_BLOCK_SIZE = 6;
@@ -1063,14 +1013,14 @@ static void conv32fC8_1x1_kpair(const void* inp__, const void* residual__, void*
                 }
             }
         }
-    });
+    }, nstripes);
 }
 #endif // CV_SIMD256 && __AVX2__
 
 // Specialized 2D 3x3 convolution kernel with stride=1, dilation=1.
 static void conv32fC8_3x3s1(const void* inp__, const void* residual__, void* out__,
                               const ConvState& cs, const void* weights__,
-                              const float* scale__, const float* bias__)
+                              const float* scale__, const float* bias__, int kblk0)
 {
     const MatShape& inpshape = cs.inpshape;
     const MatShape& outshape = cs.outshape;
@@ -1087,14 +1037,17 @@ static void conv32fC8_3x3s1(const void* inp__, const void* residual__, void* out
 
     int Kblk_ = cs.wshape[1];
     int C1Max_ = cs.wshape[3];
-    int total_blocks = N * cs.ngroups * Kblk_;
+    const int nKblk_ = Kblk_ - kblk0;  // the blocks before kblk0 are done by the caller
+    int total_blocks = N * cs.ngroups * nKblk_;
 
     if ((K_/cs.ngroups) % inpshape.back() != 0) {
         memset(out__, 0, outtotal*sizeof(float));
     }
 
-    int nSpatChunks_ = computeSpatChunks(total_blocks, planeblocks_);
+    const double pix_macs = convBlockMacsPerPixel(cs);
+    int nSpatChunks_ = computeSpatChunks(total_blocks, planeblocks_, pix_macs);
     int total_tasks = total_blocks * nSpatChunks_;
+    const double nstripes = convStripes(total_tasks, pix_macs * total_blocks * planeblocks_);
 
     parallel_for_(Range(0, total_tasks), [&](const Range& range) {
         constexpr int SPAT_BLOCK_SIZE = 10;
@@ -1137,10 +1090,10 @@ static void conv32fC8_3x3s1(const void* inp__, const void* residual__, void* out
             const int chunk_id = t % nSpatChunks;
             const int p0 = chunk_id * planeblocks / nSpatChunks;
             const int p1 = (chunk_id + 1) * planeblocks / nSpatChunks;
-            const int n = block_id / (ngroups * Kblk);
-            const int rem = block_id - n * (ngroups * Kblk);
-            const int g = rem / Kblk;
-            const int kblk = rem - g * Kblk;
+            const int n = block_id / (ngroups * nKblk_);
+            const int rem = block_id - n * (ngroups * nKblk_);
+            const int g = rem / nKblk_;
+            const int kblk = kblk0 + rem - g * nKblk_;
 
             const int k_base = g * Kg + kblk * K0;
             if (k_base >= K) continue;
@@ -1344,15 +1297,15 @@ static void conv32fC8_3x3s1(const void* inp__, const void* residual__, void* out
                 scatterScalarOut(aligned_k, k_base, k_count, K0shift, K0, planesize, outptr, outbuf);
             }
         }
-    });
+    }, nstripes);
 }
 
 #if CV_SIMD256 && defined(__AVX2__)
-// 3x3 stride-1 conv, same 6x16 AVX2 / 2-Kblk shape as conv32fC8_1x1_kpair.
-// Dispatcher requires ksize=9, strides=1, dilations=1, Kblk even, K%K0==0, ngroups==1.
-static void conv32fC8_3x3s1_kpair(const void* inp__, const void* residual__, void* out__,
-                                  const ConvState& cs, const void* weights__,
-                                  const float* scale__, const float* bias__)
+// Fast AVX2 3x3 conv for any stride: computes two blocks of 8 output channels at once.
+// Covers the first Kpair_ pairs of full blocks.
+static void conv32fC8_3x3_kpair(const void* inp__, const void* residual__, void* out__,
+                                const ConvState& cs, const void* weights__,
+                                const float* scale__, const float* bias__, int Kpair_)
 {
     const MatShape& inpshape = cs.inpshape;
     const MatShape& outshape = cs.outshape;
@@ -1367,12 +1320,12 @@ static void conv32fC8_3x3s1_kpair(const void* inp__, const void* residual__, voi
 
     int Kblk_ = cs.wshape[1];
     int C1Max_ = cs.wshape[3];
-    CV_Assert((Kblk_ & 1) == 0);
-    int Kpair_ = Kblk_ / 2;
     int total_blocks_pair = N * cs.ngroups * Kpair_;
 
-    int nSpatChunks_ = computeSpatChunks(total_blocks_pair, planeblocks_);
+    const double pix_macs = 2 * convBlockMacsPerPixel(cs);
+    int nSpatChunks_ = computeSpatChunks(total_blocks_pair, planeblocks_, pix_macs);
     int total_tasks = total_blocks_pair * nSpatChunks_;
+    const double nstripes = convStripes(total_tasks, pix_macs * total_blocks_pair * planeblocks_);
 
     parallel_for_(Range(0, total_tasks), [&](const Range& range) {
         constexpr int SPAT_BLOCK_SIZE = 6;
@@ -1392,6 +1345,7 @@ static void conv32fC8_3x3s1_kpair(const void* inp__, const void* residual__, voi
         const int Hi = ndims_ >= 5 ? inpshape[ndims_-3] : 1;
         const int Wi = inpshape[ndims_-2];
         const int padY = cs.pads[1], padX = cs.pads[2];
+        const int SY = cs.strides[1], SX = cs.strides[2];
         int planeblocks = planeblocks_;
         int planesize = planeblocks*K0;
         int iplanesize = Hi*Wi*C0;
@@ -1469,8 +1423,8 @@ static void conv32fC8_3x3s1_kpair(const void* inp__, const void* residual__, voi
 
                 int yj = p / W;
                 int xj = p - yj * W;
-                int yi_base = yj - padY;
-                int xi_base = xj - padX;
+                int yi_base = yj*SY - padY;
+                int xi_base = xj*SX - padX;
                 bool same_row = (xj + SPAT_BLOCK_SIZE <= W);
                 bool y_inner = (yj >= innerY0 && yj < innerY1);
                 bool all_inner = same_row && y_inner && (xj >= innerX0) &&
@@ -1508,7 +1462,7 @@ static void conv32fC8_3x3s1_kpair(const void* inp__, const void* residual__, voi
                     const float* inp_yx_base = inpbaseptr + (yi_base * Wi + xi_base) * C0;
                     const float* inp_pos[SPAT_BLOCK_SIZE];
                     for (int j = 0; j < SPAT_BLOCK_SIZE; j++)
-                        inp_pos[j] = inp_yx_base + j * C0;
+                        inp_pos[j] = inp_yx_base + j * SX * C0;
 
                     #define GET_BASE_INNER(j, kpos, c1) (inp_pos[j] + inp_ofs[kpos] + (c1) * iplanesize)
                     KPAIR3_FMA_BODY(GET_BASE_INNER);
@@ -1519,8 +1473,8 @@ static void conv32fC8_3x3s1_kpair(const void* inp__, const void* residual__, voi
 
                     if (same_row) {
                         for (int j = 0; j < SPAT_BLOCK_SIZE; j++) {
-                            yi_arr[j] = yj - padY;
-                            xi_arr[j] = xj + j - padX;
+                            yi_arr[j] = yj*SY - padY;
+                            xi_arr[j] = (xj + j)*SX - padX;
                             inner_arr[j] = y_inner && ((xj + j) >= innerX0 && (xj + j) < innerX1);
                         }
                     } else {
@@ -1528,8 +1482,8 @@ static void conv32fC8_3x3s1_kpair(const void* inp__, const void* residual__, voi
                             int pj = p + j;
                             int yj_ = pj / W;
                             int xj_ = pj - yj_ * W;
-                            yi_arr[j] = yj_ - padY;
-                            xi_arr[j] = xj_ - padX;
+                            yi_arr[j] = yj_*SY - padY;
+                            xi_arr[j] = xj_*SX - padX;
                             inner_arr[j] = (yj_ >= innerY0 && yj_ < innerY1) &&
                                            (xj_ >= innerX0 && xj_ < innerX1);
                         }
@@ -1595,8 +1549,8 @@ static void conv32fC8_3x3s1_kpair(const void* inp__, const void* residual__, voi
             {
                 int yj = p / W;
                 int xj = p - yj * W;
-                int yi_s = yj - padY;
-                int xi_s = xj - padX;
+                int yi_s = yj*SY - padY;
+                int xi_s = xj*SX - padX;
 
                 __m256 sa = _mm256_setzero_ps();
                 __m256 sb = _mm256_setzero_ps();
@@ -1649,7 +1603,7 @@ static void conv32fC8_3x3s1_kpair(const void* inp__, const void* residual__, voi
                 }
             }
         }
-    });
+    }, nstripes);
 }
 #endif // CV_SIMD256 && __AVX2__
 
@@ -1679,8 +1633,10 @@ static void conv32fC8_1x1_strided(const void* inp__, const void* residual__, voi
         memset(out__, 0, outtotal*sizeof(float));
     }
 
-    int nSpatChunks_ = computeSpatChunks(total_blocks, planeblocks_);
+    const double pix_macs = convBlockMacsPerPixel(cs);
+    int nSpatChunks_ = computeSpatChunks(total_blocks, planeblocks_, pix_macs);
     int total_tasks = total_blocks * nSpatChunks_;
+    const double nstripes = convStripes(total_tasks, pix_macs * total_blocks * planeblocks_);
 
     parallel_for_(Range(0, total_tasks), [&](const Range& range) {
         constexpr int SPAT_BLOCK_SIZE = 10;
@@ -1841,13 +1797,13 @@ static void conv32fC8_1x1_strided(const void* inp__, const void* residual__, voi
                 scatterScalarOut(aligned_k, k_base, k_count, K0shift, K0, planesize, outptr, outbuf);
             }
         }
-    });
+    }, nstripes);
 }
 
 // 2D 3x3 convolution with arbitrary stride and dilation = 1.
 static void conv32fC8_3x3_strided(const void* inp__, const void* residual__, void* out__,
                                    const ConvState& cs, const void* weights__,
-                                   const float* scale__, const float* bias__)
+                                   const float* scale__, const float* bias__, int kblk0)
 {
     const MatShape& inpshape = cs.inpshape;
     const MatShape& outshape = cs.outshape;
@@ -1864,14 +1820,17 @@ static void conv32fC8_3x3_strided(const void* inp__, const void* residual__, voi
 
     int Kblk_ = cs.wshape[1];
     int C1Max_ = cs.wshape[3];
-    int total_blocks = N * cs.ngroups * Kblk_;
+    const int nKblk_ = Kblk_ - kblk0;  // the blocks before kblk0 are done by the caller
+    int total_blocks = N * cs.ngroups * nKblk_;
 
     if ((K_/cs.ngroups) % inpshape.back() != 0) {
         memset(out__, 0, outtotal*sizeof(float));
     }
 
-    int nSpatChunks_ = computeSpatChunks(total_blocks, planeblocks_);
+    const double pix_macs = convBlockMacsPerPixel(cs);
+    int nSpatChunks_ = computeSpatChunks(total_blocks, planeblocks_, pix_macs);
     int total_tasks = total_blocks * nSpatChunks_;
+    const double nstripes = convStripes(total_tasks, pix_macs * total_blocks * planeblocks_);
 
     parallel_for_(Range(0, total_tasks), [&](const Range& range) {
         constexpr int SPAT_BLOCK_SIZE = 10;
@@ -1918,10 +1877,10 @@ static void conv32fC8_3x3_strided(const void* inp__, const void* residual__, voi
             const int chunk_id = t % nSpatChunks;
             const int p0 = chunk_id * planeblocks / nSpatChunks;
             const int p1 = (chunk_id + 1) * planeblocks / nSpatChunks;
-            const int n = block_id / (ngroups * Kblk);
-            const int rem = block_id - n * (ngroups * Kblk);
-            const int g = rem / Kblk;
-            const int kblk = rem - g * Kblk;
+            const int n = block_id / (ngroups * nKblk_);
+            const int rem = block_id - n * (ngroups * nKblk_);
+            const int g = rem / nKblk_;
+            const int kblk = kblk0 + rem - g * nKblk_;
 
             const int k_base = g * Kg + kblk * K0;
             if (k_base >= K) continue;
@@ -2121,7 +2080,7 @@ static void conv32fC8_3x3_strided(const void* inp__, const void* residual__, voi
                 scatterScalarOut(aligned_k, k_base, k_count, K0shift, K0, planesize, outptr, outbuf);
             }
         }
-    });
+    }, nstripes);
 }
 
 #endif  // !CV_SIMD_SCALABLE
@@ -2141,7 +2100,9 @@ static void conv32fC8(const void* inp__, const void* residual__, void* out__,
 {
 #if !CV_SIMD_SCALABLE  // RVV: skip the C0=8-specialized kernels; use the generic runtime-C0 path
     int ksize = cs.wshape[2];
-    if (ksize == 1 && cs.strides[0]*cs.strides[1]*cs.strides[2] == 1) {
+    // ksize is the tap count, so 1x9 and 9x1 kernels also give 9; check the real 3x3 shape.
+    const bool is3x3 = cs.kshape[0] == 1 && cs.kshape[1] == 3 && cs.kshape[2] == 3;
+    if (ksize == 1 && cs.strides[0]*cs.strides[1]*cs.strides[2] == 1 && !cs.hasPadding()) {
     #if CV_SIMD256 && defined(__AVX2__)
         // Pair-Kblk fast path: 6×16 AVX2 microkernel for wide-C 1x1 stride=1.
         // Requires Kblk even and K aligned to K0 (so both Kblks are full).
@@ -2161,24 +2122,29 @@ static void conv32fC8(const void* inp__, const void* residual__, void* out__,
         cs.outshape.dims <= 5) {
         return conv32fC8_1x1_strided(inp__, residual__, out__, cs, weights__, scale__, bias__);
     }
-    if (ksize == 9 && cs.strides[1] == 1 && cs.strides[2] == 1 &&
+    if (is3x3 && cs.strides[0] == 1 &&
         cs.dilations[1] == 1 && cs.dilations[2] == 1 &&
         cs.outshape.dims <= 5) {
+        int Kpair = 0;
     #if CV_SIMD256 && defined(__AVX2__)
-        int Kblk = cs.wshape[1];
-        int Cg = cs.inpshape.channels() / cs.ngroups;
-        int cblocks = (Cg + 7) / 8;
-        int K_ = cs.outshape.channels();
-        if ((Kblk & 1) == 0 && (K_ % 8) == 0 && cblocks >= 8 && cs.ngroups == 1) {
-            return conv32fC8_3x3s1_kpair(inp__, residual__, out__, cs, weights__, scale__, bias__);
-        }
+        // Any input channel count: also faster on narrow inputs (measured on YOLO26n).
+        if (cs.ngroups == 1)
+            Kpair = cs.outshape.channels() / 16;
     #endif
-        return conv32fC8_3x3s1(inp__, residual__, out__, cs, weights__, scale__, bias__);
-    }
-    if (ksize == 9 && cs.strides[0] == 1 &&
-        cs.dilations[1] == 1 && cs.dilations[2] == 1 &&
-        cs.outshape.dims <= 5) {
-        return conv32fC8_3x3_strided(inp__, residual__, out__, cs, weights__, scale__, bias__);
+        const int kblk0 = 2 * Kpair;
+        // An odd or partial block is left over. It goes first: with a partial block the
+        // single-block kernel zeroes the whole output.
+        if (kblk0 < cs.wshape[1]) {
+            if (cs.strides[1] == 1 && cs.strides[2] == 1)
+                conv32fC8_3x3s1(inp__, residual__, out__, cs, weights__, scale__, bias__, kblk0);
+            else
+                conv32fC8_3x3_strided(inp__, residual__, out__, cs, weights__, scale__, bias__, kblk0);
+        }
+    #if CV_SIMD256 && defined(__AVX2__)
+        if (Kpair > 0)
+            conv32fC8_3x3_kpair(inp__, residual__, out__, cs, weights__, scale__, bias__, Kpair);
+    #endif
+        return;
     }
 #endif  // !CV_SIMD_SCALABLE
 
@@ -2204,8 +2170,10 @@ static void conv32fC8(const void* inp__, const void* residual__, void* out__,
         memset(out__, 0, outtotal*sizeof(float));
     }
 
-    int nSpatChunksGen_ = computeSpatChunks(total_blocks, planeblocks_);
+    const double pix_macs = convBlockMacsPerPixel(cs);
+    int nSpatChunksGen_ = computeSpatChunks(total_blocks, planeblocks_, pix_macs);
     int total_tasks_gen = total_blocks * nSpatChunksGen_;
+    const double nstripes = convStripes(total_tasks_gen, pix_macs * total_blocks * planeblocks_);
 
     parallel_for_(Range(0, total_tasks_gen), [&](const Range& range) {
         // Offer this task range to an accelerated HAL first, flattening the descriptor into a
@@ -2316,7 +2284,7 @@ static void conv32fC8(const void* inp__, const void* residual__, void* out__,
         setupActivation(cs, K, fastActivation, activParams, activation, maxval, defaultAlpha);
 
         // 1x1x1 convolution with (1,1,1) strides:
-        bool is_1x1s1 = (ksize == 1 && Sz*Sy*Sx == 1);
+        bool is_1x1s1 = (ksize == 1 && Sz*Sy*Sx == 1 && !cs.hasPadding());
         if (is_1x1s1) {
             W *= D*H;
             Wi *= Di*Hi;
@@ -2608,7 +2576,7 @@ static void conv32fC8(const void* inp__, const void* residual__, void* out__,
                 scatterScalarOut(aligned_k, k_base, k_count, K0shift, K0, planesize, outptr, outbuf);
             }
         }
-    });
+    }, nstripes);
 }
 #if defined(__GNUC__) && !defined(__clang__) && defined(__riscv) && __GNUC__ < 15
 #pragma GCC pop_options

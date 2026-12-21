@@ -22,11 +22,9 @@ namespace cv { namespace dnn { namespace cuda4dnn {
     struct BaseOp : public CUDABackendNode
     {
     protected:
-        using wrapper_type = GetCUDABackendWrapperType<T>;
-
         void forward(
-            const std::vector<cuda::GpuMatND>& inputs,
-            const std::vector<cuda::GpuMatND>& outputs,
+            const std::vector<UMat>& inputs,
+            const std::vector<UMat>& outputs,
             csl::Workspace& workspace) override
         {
             for (int i = 0; i < inputs.size(); i++)
@@ -542,6 +540,20 @@ namespace cv { namespace dnn { namespace cuda4dnn {
         void calculate(csl::TensorSpan<T> output, csl::TensorView<T> input) const
         {
             kernels::gelu<T>(stream, output, input);
+        }
+
+    private:
+        csl::Stream stream;
+    };
+
+    template <class T>
+    class GeluApproximationOp final : public BaseOp<GeluApproximationOp, T> {
+    public:
+        GeluApproximationOp(csl::Stream stream_) : stream(std::move(stream_)) { }
+
+        void calculate(csl::TensorSpan<T> output, csl::TensorView<T> input) const
+        {
+            kernels::gelu_approximation<T>(stream, output, input);
         }
 
     private:

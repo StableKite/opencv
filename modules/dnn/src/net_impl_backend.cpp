@@ -144,10 +144,6 @@ Ptr<BackendWrapper> Net::Impl::wrap(Mat& host)
             (preferableTarget == DNN_TARGET_CPU || preferableTarget == DNN_TARGET_CPU_FP16))
         return Ptr<BackendWrapper>();
 
-    MatShape shape(host.dims);
-    for (int i = 0; i < host.dims; ++i)
-        shape[i] = host.size[i];
-
     void* data = host.data;
     if (backendWrappers.find(data) != backendWrappers.end())
     {
@@ -191,19 +187,19 @@ Ptr<BackendWrapper> Net::Impl::wrap(Mat& host)
             {
             case CV_32F:
                 if (preferableTarget == DNN_TARGET_CUDA_FP16)
-                    return CUDABackendWrapperFP16::create(baseBuffer, shape);
+                    return CUDABackendWrapperFP16::create(baseBuffer, host);
                 else
-                    return CUDABackendWrapperFP32::create(baseBuffer, shape);
+                    return CUDABackendWrapperFP32::create(baseBuffer, host);
             case CV_8S:
-                return CUDABackendWrapperINT8::create(baseBuffer, shape);
+                return CUDABackendWrapperINT8::create(baseBuffer, host);
             case CV_8U:
-                return CUDABackendWrapperUINT8::create(baseBuffer, shape);
+                return CUDABackendWrapperUINT8::create(baseBuffer, host);
             case CV_32S:
-                return CUDABackendWrapperINT32::create(baseBuffer, shape);
+                return CUDABackendWrapperINT32::create(baseBuffer, host);
             case CV_64S:
-                return CUDABackendWrapperINT64::create(baseBuffer, shape);
+                return CUDABackendWrapperINT64::create(baseBuffer, host);
             case CV_Bool:
-                return CUDABackendWrapperBOOL::create(baseBuffer, shape);
+                return CUDABackendWrapperBOOL::create(baseBuffer, host);
             default:
                 CV_Error(Error::BadDepth, "Unsupported mat type for CUDA");
             }
@@ -259,7 +255,7 @@ void Net::Impl::initBackend(const std::vector<LayerPin>& blobsToKeep_)
     else if (preferableBackend == DNN_BACKEND_CUDA)
     {
 #ifdef HAVE_CUDA
-        initCUDABackend(blobsToKeep_);
+        initCUDABackend();
 #else
         CV_Error(Error::StsNotImplemented, "This OpenCV version is built without support of CUDA/CUDNN");
 #endif
@@ -307,6 +303,14 @@ void Net::Impl::setPreferableBackend(Net& net, int backendId)
 
     if (preferableBackend == backendId)
         return;
+
+#ifdef OPENCV_DNN_OPENVINO_ENGINE
+    if (ov_engine)
+    {
+        preferableBackend = backendId;  // the whole model runs in OpenVINO whatever the backend
+        return;
+    }
+#endif
 
 #ifdef HAVE_ONNXRUNTIME
     if (useOrtEngine && mainGraph && modelFormat == DNN_MODEL_ONNX && !modelFileName.empty())
@@ -364,6 +368,14 @@ void Net::Impl::setPreferableBackend(Net& net, int backendId)
 
 void Net::Impl::setPreferableTarget(int targetId)
 {
+#ifdef OPENCV_DNN_OPENVINO_ENGINE
+    if (ov_engine)
+    {
+        setOpenVINOTarget(targetId);
+        return;
+    }
+#endif
+
 #ifdef HAVE_ONNXRUNTIME
     if (useOrtEngine && mainGraph && modelFormat == DNN_MODEL_ONNX && !modelFileName.empty())
     {
@@ -379,8 +391,11 @@ void Net::Impl::setPreferableTarget(int targetId)
 
     if (mainGraph)
     {
+        if (targetId == DNN_TARGET_CPU
 #ifdef HAVE_CUDA
-        if (targetId == DNN_TARGET_CPU || IS_DNN_CUDA_TARGET(targetId))
+            || IS_DNN_CUDA_TARGET(targetId)
+#endif
+            )
         {
             if (preferableTarget != targetId) {
                 preferableTarget = targetId;
@@ -388,7 +403,6 @@ void Net::Impl::setPreferableTarget(int targetId)
             }
             return;
         }
-#endif
         CV_LOG_WARNING(NULL, "Targets are not supported by the new graph engine for now");
         return;
     }

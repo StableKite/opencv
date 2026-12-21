@@ -75,8 +75,8 @@
 namespace cv {
 
 // forward declarations
-typedef void (*TransformFunc)(const uchar* src, uchar* dst, const uchar* m, int len, int scn, int dcn);
-typedef void (*ScaleAddFunc)(const uchar* src1, const uchar* src2, uchar* dst, int len, const void* alpha);
+typedef void (*TransformFunc)(const void* src, void* dst, const void* m, int len, int scn, int dcn);
+typedef void (*ScaleAddFunc)(const void* src1, const void* src2, void* dst, int len, const void* alpha);
 typedef void (*MulTransposedFunc)(const Mat& src, const/*preallocated*/ Mat& dst, const Mat& delta, double scale);
 typedef double (*MahalanobisImplFunc)(const Mat& v1, const Mat& v2, const Mat& icovar, double *diff_buffer /*[len]*/, int len /*=v1.total()*/);
 
@@ -114,6 +114,14 @@ double dotProd_16s(const short* src1, const short* src2, int len);
 double dotProd_32s(const int* src1, const int* src2, int len);
 double dotProd_32f(const float* src1, const float* src2, int len);
 double dotProd_64f(const double* src1, const double* src2, int len);
+double dotProd_16f(const hfloat* src1, const hfloat* src2, int len);
+double dotProd_16bf(const bfloat* src1, const bfloat* src2, int len);
+double dotProd_bool(const uchar* src1, const uchar* src2, int len);
+double dotProd_64u(const uint64* src1, const uint64* src2, int len);
+double dotProd_64s(const int64* src1, const int64* src2, int len);
+double dotProd_32u(const unsigned* src1, const unsigned* src2, int len);
+double dotProd_8f(const fp8_t* src1, const fp8_t* src2, int len);
+double dotProd_8fnuz(const fp8a_t* src1, const fp8a_t* src2, int len);
 
 
 
@@ -198,7 +206,7 @@ GEMM_TransposeBlock( const uchar* src, size_t src_step,
     }
 }
 
-#if CV_SIMD
+#if (CV_SIMD || CV_SIMD_SCALABLE)
 template<typename ST> struct VecTraits;
 
 template<> struct VecTraits<float> {
@@ -209,7 +217,7 @@ template<> struct VecTraits<float> {
 };
 #endif
 
-#if CV_SIMD_64F
+#if (CV_SIMD_64F || CV_SIMD_SCALABLE_64F)
 template<> struct VecTraits<double> {
     typedef v_float64 VT;
     static inline VT zero() { return vx_setzero_f64(); }
@@ -218,7 +226,7 @@ template<> struct VecTraits<double> {
 };
 #endif
 
-#if CV_SIMD
+#if (CV_SIMD || CV_SIMD_SCALABLE)
 template<typename ST>
 static inline ST simdDotProduct(const ST* a, const ST* b, int n, int& k)
 {
@@ -243,7 +251,7 @@ static inline ST simdDotProduct(const ST* a, const ST* b, int n, int& k)
 }
 #endif
 
-#if CV_SIMD_64F
+#if (CV_SIMD_64F || CV_SIMD_SCALABLE_64F)
 // Float input, double accumulation dot product (for 32FC1 where WT=double)
 static inline double simdDotProduct_f32f64(const float* a, const float* b, int n, int& k)
 {
@@ -408,7 +416,7 @@ static inline void simdGEMM_kj_f32f64(
 }
 #endif
 
-#if CV_SIMD
+#if (CV_SIMD || CV_SIMD_SCALABLE)
 template<typename ST>
 static inline void simdGEMM_kj(
     const ST* a_data, const ST* _b_data, size_t b_step,
@@ -692,7 +700,7 @@ GEMMSingleMul( const T* a_data, size_t a_step,
             }
 
             j = 0;
-#if CV_SIMD_64F && CV_GEMM_SIMD_ENABLED
+#if (CV_SIMD_64F || CV_SIMD_SCALABLE_64F) && CV_GEMM_SIMD_ENABLED
             if( sizeof(WT) == sizeof(double) )
             {
                 if( sizeof(T) == sizeof(double) )
@@ -778,7 +786,7 @@ GEMMSingleMul( const T* a_data, size_t a_step,
             {
                 WT al(a_data[k]);
                 j=0;
-#if CV_SIMD_64F
+#if (CV_SIMD_64F || CV_SIMD_SCALABLE_64F)
                 if( sizeof(WT) == sizeof(double) )
                 {
                     if( sizeof(T) == sizeof(double) )
@@ -829,7 +837,7 @@ GEMMSingleMul( const T* a_data, size_t a_step,
         }
     }
 }
-#if CV_SIMD_64F
+#if (CV_SIMD_64F || CV_SIMD_SCALABLE_64F)
 template<typename WT>
 static inline void setDoubleDataZero(WT* d_data, int m, int vlanes)
 {
@@ -909,7 +917,7 @@ static inline void simdBlockMul_kj(
     for( int k = 0; k < n; k++, b_data += b_step )
         simdMulAdd(b_data, d_data, m, (double)a_data[k]);
 }
-#endif // CV_SIMD_64F
+#endif // CV_SIMD_64F || CV_SIMD_SCALABLE_64F
 
 template<typename T, typename WT> static void
 GEMMBlockMul( const T* a_data, size_t a_step,
@@ -995,7 +1003,7 @@ GEMMBlockMul( const T* a_data, size_t a_step,
                     a_buf[k] = a_data[a_step1*k];
                 a_data = a_buf;
             }
-#if CV_SIMD_64F && CV_GEMM_SIMD_ENABLED
+#if (CV_SIMD_64F || CV_SIMD_SCALABLE_64F) && CV_GEMM_SIMD_ENABLED
             if( sizeof(WT) == sizeof(double) )
             {
                 if( sizeof(T) == sizeof(double) )
@@ -1135,6 +1143,31 @@ typedef void (*GEMMBlockMulFunc)( const void* src1, size_t step1,
 typedef void (*GEMMStoreFunc)( const void* src1, size_t step1,
                    const void* src2, size_t step2, void* dst, size_t dststep,
                    Size dstsize, double alpha, double beta, int flags );
+
+template<typename T, typename WT, void (*fn)(const T*, size_t, const T*, size_t, const T*, size_t, T*, size_t, Size, Size, double, double, int)>
+static void gemmSingleMulWrap( const void* src1, size_t step1,
+                   const void* src2, size_t step2, const void* src3, size_t step3,
+                   void* dst, size_t dststep, Size srcsize, Size dstsize,
+                   double alpha, double beta, int flags )
+{
+    fn((const T*)src1, step1, (const T*)src2, step2, (const T*)src3, step3, (T*)dst, dststep, srcsize, dstsize, alpha, beta, flags);
+}
+
+template<typename T, typename WT, void (*fn)(const T*, size_t, const T*, size_t, WT*, size_t, Size, Size, int)>
+static void gemmBlockMulWrap( const void* src1, size_t step1,
+                   const void* src2, size_t step2, void* dst, size_t dststep,
+                   Size srcsize, Size dstsize, int flags )
+{
+    fn((const T*)src1, step1, (const T*)src2, step2, (WT*)dst, dststep, srcsize, dstsize, flags);
+}
+
+template<typename T, typename WT, void (*fn)(const T*, size_t, const WT*, size_t, T*, size_t, Size, double, double, int)>
+static void gemmStoreWrap( const void* src1, size_t step1,
+                   const void* src2, size_t step2, void* dst, size_t dststep,
+                   Size dstsize, double alpha, double beta, int flags )
+{
+    fn((const T*)src1, step1, (const WT*)src2, step2, (T*)dst, dststep, dstsize, alpha, beta, flags);
+}
 
 static void GEMMSingleMul_32f( const float* a_data, size_t a_step,
               const float* b_data, size_t b_step,
@@ -1560,28 +1593,28 @@ static void gemmImpl( Mat A, Mat B, double alpha,
 
     if( type == CV_32FC1 )
     {
-        singleMulFunc = (GEMMSingleMulFunc)GEMMSingleMul_32f;
-        blockMulFunc = (GEMMBlockMulFunc)GEMMBlockMul_32f;
-        storeFunc = (GEMMStoreFunc)GEMMStore_32f;
+        singleMulFunc = gemmSingleMulWrap<float, double, GEMMSingleMul_32f>;
+        blockMulFunc = gemmBlockMulWrap<float, double, GEMMBlockMul_32f>;
+        storeFunc = gemmStoreWrap<float, double, GEMMStore_32f>;
     }
     else if( type == CV_64FC1 )
     {
-        singleMulFunc = (GEMMSingleMulFunc)GEMMSingleMul_64f;
-        blockMulFunc = (GEMMBlockMulFunc)GEMMBlockMul_64f;
-        storeFunc = (GEMMStoreFunc)GEMMStore_64f;
+        singleMulFunc = gemmSingleMulWrap<double, double, GEMMSingleMul_64f>;
+        blockMulFunc = gemmBlockMulWrap<double, double, GEMMBlockMul_64f>;
+        storeFunc = gemmStoreWrap<double, double, GEMMStore_64f>;
     }
     else if( type == CV_32FC2 )
     {
-        singleMulFunc = (GEMMSingleMulFunc)GEMMSingleMul_32fc;
-        blockMulFunc = (GEMMBlockMulFunc)GEMMBlockMul_32fc;
-        storeFunc = (GEMMStoreFunc)GEMMStore_32fc;
+        singleMulFunc = gemmSingleMulWrap<Complexf, Complexd, GEMMSingleMul_32fc>;
+        blockMulFunc = gemmBlockMulWrap<Complexf, Complexd, GEMMBlockMul_32fc>;
+        storeFunc = gemmStoreWrap<Complexf, Complexd, GEMMStore_32fc>;
     }
     else
     {
         CV_Assert( type == CV_64FC2 );
-        singleMulFunc = (GEMMSingleMulFunc)GEMMSingleMul_64fc;
-        blockMulFunc = (GEMMBlockMulFunc)GEMMBlockMul_64fc;
-        storeFunc = (GEMMStoreFunc)GEMMStore_64fc;
+        singleMulFunc = gemmSingleMulWrap<Complexd, Complexd, GEMMSingleMul_64fc>;
+        blockMulFunc = gemmBlockMulWrap<Complexd, Complexd, GEMMBlockMul_64fc>;
+        storeFunc = gemmStoreWrap<Complexd, Complexd, GEMMStore_64fc>;
     }
 
     if( (d_size.width == 1 || len == 1) && !(flags & GEMM_2_T) && B.isContinuous() )
@@ -2844,13 +2877,19 @@ diagtransform_64f(const double* src, double* dst, const double* m, int len, int 
 }
 
 
+template<typename T, typename WT, void (*fn)(const T*, T*, const WT*, int, int, int)>
+static void transformWrap(const void* src, void* dst, const void* m, int len, int scn, int dcn)
+{
+    fn((const T*)src, (T*)dst, (const WT*)m, len, scn, dcn);
+}
+
 TransformFunc getTransformFunc(int depth)
 {
     static TransformFunc transformTab[CV_DEPTH_MAX] =
     {
-        (TransformFunc)transform_8u, (TransformFunc)transform_8s, (TransformFunc)transform_16u,
-        (TransformFunc)transform_16s, (TransformFunc)transform_32s, (TransformFunc)transform_32f,
-        (TransformFunc)transform_64f, 0
+        transformWrap<uchar, float, transform_8u>, transformWrap<schar, float, transform_8s>, transformWrap<ushort, float, transform_16u>,
+        transformWrap<short, float, transform_16s>, transformWrap<int, double, transform_32s>, transformWrap<float, float, transform_32f>,
+        transformWrap<double, double, transform_64f>, 0
     };
 
     return transformTab[depth];
@@ -2860,9 +2899,9 @@ TransformFunc getDiagTransformFunc(int depth)
 {
     static TransformFunc diagTransformTab[CV_DEPTH_MAX] =
     {
-        (TransformFunc)diagtransform_8u, (TransformFunc)diagtransform_8s, (TransformFunc)diagtransform_16u,
-        (TransformFunc)diagtransform_16s, (TransformFunc)diagtransform_32s, (TransformFunc)diagtransform_32f,
-        (TransformFunc)diagtransform_64f, 0
+        transformWrap<uchar, float, diagtransform_8u>, transformWrap<schar, float, diagtransform_8s>, transformWrap<ushort, float, diagtransform_16u>,
+        transformWrap<short, float, diagtransform_16s>, transformWrap<int, double, diagtransform_32s>, transformWrap<float, float, diagtransform_32f>,
+        transformWrap<double, double, diagtransform_64f>, 0
     };
 
     return diagTransformTab[depth];
@@ -2875,8 +2914,11 @@ TransformFunc getDiagTransformFunc(int depth)
 \****************************************************************************************/
 
 template<typename T> static void
-perspectiveTransform_( const T* src, T* dst, const double* m, int len, int scn, int dcn )
+perspectiveTransform_( const void* _src, void* _dst, const void* _m_ptr, int len, int scn, int dcn )
 {
+    const T* src = (const T*)_src;
+    T* dst = (T*)_dst;
+    const double* m = (const double*)_m_ptr;
     const double eps = FLT_EPSILON;
     int i;
 
@@ -2959,24 +3001,12 @@ perspectiveTransform_( const T* src, T* dst, const double* m, int len, int scn, 
     }
 }
 
-static void
-perspectiveTransform_32f(const float* src, float* dst, const double* m, int len, int scn, int dcn)
-{
-    perspectiveTransform_(src, dst, m, len, scn, dcn);
-}
-
-static void
-perspectiveTransform_64f(const double* src, double* dst, const double* m, int len, int scn, int dcn)
-{
-    perspectiveTransform_(src, dst, m, len, scn, dcn);
-}
-
 TransformFunc getPerspectiveTransform(int depth)
 {
     if (depth == CV_32F)
-        return (TransformFunc)perspectiveTransform_32f;
+        return perspectiveTransform_<float>;
     if (depth == CV_64F)
-        return (TransformFunc)perspectiveTransform_64f;
+        return perspectiveTransform_<double>;
     CV_Assert(0 && "Not supported");
 }
 
@@ -2986,10 +3016,13 @@ TransformFunc getPerspectiveTransform(int depth)
 *                                       ScaleAdd                                         *
 \****************************************************************************************/
 
-static void scaleAdd_32f(const float* src1, const float* src2, float* dst,
-                         int len, float* _alpha)
+static void scaleAdd_32f(const void* _src1, const void* _src2, void* _dst,
+                         int len, const void* _alpha)
 {
-    float alpha = *_alpha;
+    const float* src1 = (const float*)_src1;
+    const float* src2 = (const float*)_src2;
+    float* dst = (float*)_dst;
+    float alpha = *(const float*)_alpha;
     int i = 0;
 #if (CV_SIMD || CV_SIMD_SCALABLE)
     v_float32 v_alpha = vx_setall_f32(alpha);
@@ -3003,10 +3036,13 @@ static void scaleAdd_32f(const float* src1, const float* src2, float* dst,
 }
 
 
-static void scaleAdd_64f(const double* src1, const double* src2, double* dst,
-                         int len, double* _alpha)
+static void scaleAdd_64f(const void* _src1, const void* _src2, void* _dst,
+                         int len, const void* _alpha)
 {
-    double alpha = *_alpha;
+    const double* src1 = (const double*)_src1;
+    const double* src2 = (const double*)_src2;
+    double* dst = (double*)_dst;
+    double alpha = *(const double*)_alpha;
     int i = 0;
 #if (CV_SIMD_64F || CV_SIMD_SCALABLE_64F)
     v_float64 a2 = vx_setall_f64(alpha);
@@ -3022,9 +3058,9 @@ static void scaleAdd_64f(const double* src1, const double* src2, double* dst,
 ScaleAddFunc getScaleAddFunc(int depth)
 {
     if (depth == CV_32F)
-        return (ScaleAddFunc)scaleAdd_32f;
+        return scaleAdd_32f;
     if (depth == CV_64F)
-        return (ScaleAddFunc)scaleAdd_64f;
+        return scaleAdd_64f;
     CV_Assert(0 && "Not supported");
 }
 
@@ -3673,6 +3709,151 @@ double dotProd_32f(const float* src1, const float* src2, int len)
 double dotProd_64f(const double* src1, const double* src2, int len)
 {
     return dotProd_(src1, src2, len);
+}
+
+// 16F / 16BF: widen each value to float32 and multiply-add in float32, in blocks
+// like dotProd_32f, adding each block's sum to a double
+template<typename T> static inline
+double dotProdExpand_(const T* src1, const T* src2, int len)
+{
+    double r = 0.0;
+    int i = 0;
+
+#if (CV_SIMD || CV_SIMD_SCALABLE)
+    const int cWidth = VTraits<v_float32>::vlanes();
+    const int len0 = len & -cWidth, blockSize0 = 1 << 13;
+    while (i < len0)
+    {
+        const int blockSize = std::min(len0 - i, blockSize0);
+        v_float32 v_sum0 = vx_setzero_f32(), v_sum1 = vx_setzero_f32();
+        int j = i;
+
+        // two independent sums, so each multiply-add doesn't wait for the previous one
+        for (; j <= i + blockSize - cWidth * 2; j += cWidth * 2)
+        {
+            v_sum0 = v_muladd(vx_load_expand(src1 + j), vx_load_expand(src2 + j), v_sum0);
+            v_sum1 = v_muladd(vx_load_expand(src1 + j + cWidth), vx_load_expand(src2 + j + cWidth), v_sum1);
+        }
+        for (; j < i + blockSize; j += cWidth)
+            v_sum0 = v_muladd(vx_load_expand(src1 + j), vx_load_expand(src2 + j), v_sum0);
+
+        r += v_reduce_sum(v_add(v_sum0, v_sum1));
+        i += blockSize;
+    }
+    vx_cleanup();
+#endif
+    return r + dotProd_(src1 + i, src2 + i, len - i);
+}
+
+// fp8: decode through the 256-entry table (gathered with v_lut, as in cvtFp8ToF32)
+template<typename T> static inline
+double dotProdFp8_(const T* src1_, const T* src2_, int len)
+{
+    const uchar* src1 = (const uchar*)src1_;
+    const uchar* src2 = (const uchar*)src2_;
+    const float* tab = T::decodeLUT();
+    double r = 0.0;
+    int i = 0;
+
+#if (CV_SIMD || CV_SIMD_SCALABLE)
+    const int cWidth = VTraits<v_float32>::vlanes();
+    const int len0 = len & -cWidth, blockSize0 = 1 << 13;
+    while (i < len0)
+    {
+        const int blockSize = std::min(len0 - i, blockSize0);
+        v_float32 v_sum = vx_setzero_f32();
+        for (int j = i; j < i + blockSize; j += cWidth)
+        {
+            v_float32 v_src1 = v_lut(tab, v_reinterpret_as_s32(vx_load_expand_q(src1 + j)));
+            v_float32 v_src2 = v_lut(tab, v_reinterpret_as_s32(vx_load_expand_q(src2 + j)));
+            v_sum = v_muladd(v_src1, v_src2, v_sum);
+        }
+        r += v_reduce_sum(v_sum);
+        i += blockSize;
+    }
+    vx_cleanup();
+#endif
+    for (; i < len; i++)
+        r += (double)tab[src1[i]] * tab[src2[i]];
+    return r;
+}
+
+double dotProd_16f(const hfloat* src1, const hfloat* src2, int len)
+{
+    return dotProdExpand_(src1, src2, len);
+}
+
+double dotProd_16bf(const bfloat* src1, const bfloat* src2, int len)
+{
+    return dotProdExpand_(src1, src2, len);
+}
+
+// CV_Bool: any non-zero byte is true, so count the positions where both are true
+double dotProd_bool(const uchar* src1, const uchar* src2, int len)
+{
+    int r = 0;
+    int i = 0;
+
+#if (CV_SIMD || CV_SIMD_SCALABLE)
+    const int cWidth = VTraits<v_uint8>::vlanes();
+    // each lane of the uchar counter goes up by at most 1 per step, so 255 steps fit
+    const int len0 = len & -cWidth, blockSize0 = 255 * cWidth;
+    const v_uint8 v_zero = vx_setzero_u8(), v_one = vx_setall_u8(1);
+    while (i < len0)
+    {
+        const int blockSize = std::min(len0 - i, blockSize0);
+        v_uint8 v_count = vx_setzero_u8();
+
+        v_uint8 v_count1 = vx_setzero_u8();
+        int j = i;
+        // two independent counters, so each add doesn't wait for the previous one
+        for (; j <= i + blockSize - cWidth * 2; j += cWidth * 2)
+        {
+            // v_ne gives 0xFF where a byte is non-zero, so v_and of both masks is 0xFF where both are true
+            v_uint8 v_both0 = v_and(v_ne(vx_load(src1 + j), v_zero), v_ne(vx_load(src2 + j), v_zero));
+            v_uint8 v_both1 = v_and(v_ne(vx_load(src1 + j + cWidth), v_zero), v_ne(vx_load(src2 + j + cWidth), v_zero));
+            v_count = v_add(v_count, v_and(v_both0, v_one));
+            v_count1 = v_add(v_count1, v_and(v_both1, v_one));
+        }
+        for (; j < i + blockSize; j += cWidth)
+        {
+            v_uint8 v_both = v_and(v_ne(vx_load(src1 + j), v_zero), v_ne(vx_load(src2 + j), v_zero));
+            v_count = v_add(v_count, v_and(v_both, v_one));
+        }
+
+        r += (int)v_reduce_sum(v_count) + (int)v_reduce_sum(v_count1);
+        i += blockSize;
+    }
+    vx_cleanup();
+#endif
+    for (; i < len; i++)
+        r += (src1[i] != 0) & (src2[i] != 0);
+    return r;
+}
+
+double dotProd_64u(const uint64* src1, const uint64* src2, int len)
+{
+    return dotProd_(src1, src2, len);
+}
+
+double dotProd_64s(const int64* src1, const int64* src2, int len)
+{
+    return dotProd_(src1, src2, len);
+}
+
+double dotProd_32u(const unsigned* src1, const unsigned* src2, int len)
+{
+    return dotProd_(src1, src2, len);
+}
+
+double dotProd_8f(const fp8_t* src1, const fp8_t* src2, int len)
+{
+    return dotProdFp8_(src1, src2, len);
+}
+
+double dotProd_8fnuz(const fp8a_t* src1, const fp8a_t* src2, int len)
+{
+    return dotProdFp8_(src1, src2, len);
 }
 
 #endif

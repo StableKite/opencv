@@ -42,6 +42,9 @@ Net::Impl::~Impl()
     if (context)
         context->reset();
 #endif
+#ifdef HAVE_CUDA
+    cudaGraphReset();
+#endif
 }
 
 
@@ -65,6 +68,7 @@ Net::Impl::Impl()
     preferableTarget = DNN_TARGET_CPU;
     hasDynamicShapes = false;
     useWinograd = true;
+    useTF32 = true;
 
     ////////////// extra initialization for the new engine /////////////////
 
@@ -140,6 +144,7 @@ void Net::Impl::clear()
     __tensors__ = std::vector<Mat>();
     bufidxs = std::vector<int>();
     buffers = std::vector<Mat>();
+    pinnedArgs = std::vector<Arg>();
 
     mainGraph = Ptr<Graph>();
 
@@ -154,6 +159,7 @@ void Net::Impl::clear()
 
     prepared = false;
     finalized = false;
+    pinnedInputShapes.clear();
     fusedSnapshotValid = false;
     fusedSnapshot.clear();
 }
@@ -887,12 +893,6 @@ void Net::Impl::forwardLayer(LayerData& ld)
                 CV_Assert(!cudaNode.empty());
 
                 cudaNode->forward(ld.inputBlobsWrappers, ld.outputBlobsWrappers, cudaInfo->workspace);
-
-                for (auto id : ld.cudaD2HBackgroundTransfers)
-                {
-                    auto wrapper = ld.outputBlobsWrappers[id].dynamicCast<CUDABackendWrapper>();
-                    wrapper->copyToHostInBackground();
-                }
 #endif
             }
             else if (preferableBackend == DNN_BACKEND_INFERENCE_ENGINE_NGRAPH)
@@ -1197,17 +1197,8 @@ void Net::Impl::forward(std::vector<std::vector<Mat>>& outputBlobs,
         CV_Error(Error::StsBadArg, "in Net::forward(), outBlobNames cannot be empty");
     FPDenormalsIgnoreHintScope fp_denormals_ignore_scope;
 
-    if (mainGraph)
-    {
-        // In the new engine every requested name maps to a single graph output tensor,
-        // so each nested list holds exactly one blob.
-        std::vector<std::string> names(outBlobNames.begin(), outBlobNames.end());
-        std::vector<Mat> flat;
-        forwardWithMultipleOutputs(flat, names);
-        CV_Assert(flat.size() == outBlobNames.size());
-        outputBlobs.resize(outBlobNames.size());
-        for (size_t i = 0; i < outBlobNames.size(); i++)
-            outputBlobs[i].assign(1, flat[i]);
+    if (mainGraph) {
+        forwardWithMultipleOutputsPerLayer(outputBlobs, outBlobNames);
         return;
     }
 
@@ -1569,6 +1560,19 @@ void Net::Impl::setInputsNames(const std::vector<String>& inputBlobNames)
 
 void Net::Impl::setInputShape(const String& inputName, const MatShape& shape)
 {
+    if (mainGraph) {
+        const std::vector<Arg>& inputs = mainGraph->inputs();
+        for (size_t i = 0; i < inputs.size(); i++) {
+            if (args.at(inputs[i].idx).name == inputName) {
+                CV_Check(inputName, !finalized, "setInputShape() must be called before the first forward()");
+                pinnedInputShapes.resize(inputs.size());
+                pinnedInputShapes[i] = shape;
+                prepared = false;
+                return;
+            }
+        }
+        CV_Error_(Error::StsObjectNotFound, ("unknown input '%s'", inputName.c_str()));
+    }
     CV_Assert(netInputLayer);
     netInputLayer->setInputShape(inputName, shape);
 }
@@ -1577,6 +1581,11 @@ void Net::Impl::setInputShape(const String& inputName, const MatShape& shape)
 void Net::Impl::setInput(InputArray blob, const String& name, double scalefactor, const Scalar& mean)
 {
     FPDenormalsIgnoreHintScope fp_denormals_ignore_scope;
+
+    // A refused model leaves an empty net; without this the lookup below reports a
+    // missing blob, which blames the caller's input name for an import failure.
+    if (!importFailure.empty())
+        CV_Error(Error::StsError, importFailure);
 
     if (mainGraph) {
         CV_Assert(scalefactor == 1);
@@ -3014,6 +3023,20 @@ void Net::Impl::enableWinograd(bool useWinograd_)
     }
 }
 
+void Net::Impl::enableTF32(bool useTF32_)
+{
+    if (useTF32 != useTF32_)
+    {
+        useTF32 = useTF32_;
+#ifdef HAVE_CUDA
+        cudaInfo.reset();  // the cuBLAS/cuDNN handles carry the math mode
+#endif
+        if (mainGraph)
+            finalized = false;  // re-select per-op executors on next finalize()
+        else
+            clear();
+    }
+}
 
 // TODO drop?
 void Net::Impl::getLayerTypes(std::vector<String>& layersTypes) const
