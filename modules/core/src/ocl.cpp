@@ -6683,7 +6683,7 @@ void convertFromBuffer(void* cl_mem_buffer, size_t step, int rows, int cols, int
     wrapped.flags = (type & Mat::TYPE_MASK) | Mat::MAGIC_VAL;
     wrapped.usageFlags = USAGE_DEFAULT;
     const int sizes[] = { rows, cols };
-    const size_t steps[] = { step, CV_ELEM_SIZE(type) };
+    const size_t steps[] = { step, static_cast<size_t>(CV_ELEM_SIZE(type)) };
     setSize(wrapped, 2, sizes, steps, false);
     wrapped.offset = 0;
 
